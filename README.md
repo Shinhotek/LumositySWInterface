@@ -5,7 +5,7 @@ Lumosity XML protocol 을 보다 쉽고 직관적으로 사용할 수 있도록 
 ![Lumosity Software Interface](https://github.com/Shinhotek/LumositySWInterface/assets/157770885/de59d64f-7c72-4cbc-93bd-d83dc79e0fc2)
 
 ### Lumosity Software 인터페이스 설명서 :
-[Lumosity Software Interface Manual (PDF)](https://github.com/Shinhotek/LumositySWInterface/files/14274322/Lumosity.software.based.on.netFramework.Interface.Manual.pdf)
+[Lumosity Software Interface Manual (PDF)](https://gofile.me/6HWVE/jYrtv5gx7)
 
 ### Lumosity Software 다운로드 링크 :
 - **x64 (64-bit) Setup (.msi)** : [다운로드 링크](http://gofile.me/6HWVE/RUD2fLnOa)
