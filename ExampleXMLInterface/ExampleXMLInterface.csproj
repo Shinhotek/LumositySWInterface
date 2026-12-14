@@ -34,7 +34,7 @@
     <WarningLevel>4</WarningLevel>
   </PropertyGroup>
   <PropertyGroup>
-    <ApplicationIcon>Resource\Logoshot-ENG.ico</ApplicationIcon>
+    <ApplicationIcon>Resource\Lumosity_Icon.ico</ApplicationIcon>
   </PropertyGroup>
   <PropertyGroup>
     <StartupObject>
@@ -105,7 +105,7 @@
     </ProjectReference>
   </ItemGroup>
   <ItemGroup>
-    <Content Include="Resource\Logoshot-ENG.ico" />
+    <Content Include="Resource\Lumosity_Icon.ico" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="OpenCvSharp4">

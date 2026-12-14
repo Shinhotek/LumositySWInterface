@@ -63,9 +63,9 @@ namespace ExampleXMLInterface.Properties {
         /// <summary>
         ///   Looks up a localized resource of type System.Drawing.Icon similar to (Icon).
         /// </summary>
-        internal static System.Drawing.Icon Logoshot_ENG {
+        internal static System.Drawing.Icon Lumosity_Icon {
             get {
-                object obj = ResourceManager.GetObject("Logoshot_ENG", resourceCulture);
+                object obj = ResourceManager.GetObject("Lumosity_Icon", resourceCulture);
                 return ((System.Drawing.Icon)(obj));
             }
         }

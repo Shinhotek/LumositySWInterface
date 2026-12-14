@@ -11,6 +11,7 @@ using System.Drawing;
 using System.IO;
 using System.Xml;
 using System.Drawing.Text;
+using System.Globalization;
 
 namespace LumosityXMLInterface
 {
@@ -306,45 +307,86 @@ namespace LumosityXMLInterface
 
         private string _strRemotePath = string.Empty;
 
-        private static ManualResetEventSlim _receiveDone = new ManualResetEventSlim(false);
-        private string _currCmd = string.Empty;
-        private string _strError = string.Empty;
-        private bool isLoadConfErr;
-        private bool isSaveConfErr;
+        // 명령 응답 대기용 (인스턴스마다 따로 가진다)
+        private readonly ManualResetEventSlim _receiveDone = new ManualResetEventSlim(false);
+        private volatile string _currCmd = string.Empty;
+        private volatile string _strError = string.Empty;
+        // 대기 중인 명령에 대해 본체가 에러 응답을 보냈는지 여부
+        private volatile bool _bCmdFailed = false;
+        // SendData 가 응답을 기다릴 명령을 보냈는지 여부 (_cmdLock 안에서만 사용)
+        private bool _bCmdSent = false;
+        // 명령 전송~응답 대기를 직렬화하는 lock (수신 스레드는 잡지 않는다)
+        private readonly object _cmdLock = new object();
+        // _cmdLock 재진입 깊이와, lock 을 놓은 뒤 발생시킬 ErrorOccurred 수 (_cmdLock 안에서만 사용)
+        private int _nCmdDepth = 0;
+        private int _nPendingErrorEvents = 0;
+        // 대기 명령의 에러가 든 메시지를 파싱하는 동안 CmdCheckSet 이 성공으로 풀지 않게 하는 플래그 (수신 스레드 전용)
+        private bool _bSuppressCheckSet = false;
+        // Disconnected 이벤트를 연결 1회당 한 번만 발생시키기 위한 플래그 (0: 미발생, 1: 발생)
+        private int _nDisconnectNotified = 0;
+
+        // _dicAvailableEval / _dicUseEval 접근 보호용
+        private readonly object _evalLock = new object();
 
         /// <summary>
         /// Frame의 측정 항목의 결과에 대한 Event
+        /// (sender 는 수신 시점의 사용중인 Evaluation 결과를 복사한 Dictionary&lt;string, EvaluationDataSet&gt;)
+        /// <para>수신 스레드에서 발생한다. 이 핸들러 안에서 명령(메서드·프로퍼티 setter)을 직접 호출하면
+        /// 응답을 받을 수 없으므로 요청만 보내고 기다리지 않으며 결과는 false(실패)가 된다.
+        /// 응답이 필요한 명령은 UI 스레드(BeginInvoke) 등 다른 스레드에서 호출한다.</para>
         /// </summary>
         public event EventHandler FrameEvaluations;
         private void ReceivedItemsEvent()
         {
-            if (FrameEvaluations != null)
+            EventHandler handler = FrameEvaluations;
+            if (handler != null)
             {
-                FrameEvaluations(_dicUseEval, EventArgs.Empty);
+                Dictionary<string, EvaluationDataSet> snapshot;
+                lock (_evalLock)
+                {
+                    snapshot = new Dictionary<string, EvaluationDataSet>(_dicUseEval);
+                }
+
+                handler(snapshot, EventArgs.Empty);
             }
         }
 
         /// <summary>
         /// Socket의 연결이 끊어짐에 대한 Event
+        /// <para>원격에서 끊긴 경우 수신 스레드에서, Disconnect() 호출 시에는 호출한 스레드에서 발생한다.
+        /// 수신 스레드의 핸들러 안에서 호출한 명령은 응답을 기다리지 않는다.</para>
         /// </summary>
         public event EventHandler Disconnected;
         private void SocketDisconnected()
         {
-            if (Disconnected != null)
+            // 연결 1회당 한 번만 알린다. (사용자 Disconnect 와 소켓 끊김 감지가 겹쳐도 중복되지 않게)
+            if (Interlocked.Exchange(ref _nDisconnectNotified, 1) != 0)
             {
-                Disconnected(null, EventArgs.Empty);
+                return;
+            }
+
+            // 응답을 기다리던 명령이 있으면 타임아웃까지 기다리지 않고 실패로 끝낸다.
+            FailPendingCommand("Disconnected.");
+
+            EventHandler handler = Disconnected;
+            if (handler != null)
+            {
+                handler(null, EventArgs.Empty);
             }
         }
 
         /// <summary>
         /// Error 발생에 대한 Event
+        /// <para>실패한 명령을 호출한 스레드에서, 명령 처리가 끝나 내부 lock 을 놓은 뒤 발생한다.
+        /// 따라서 핸들러 안에서 다른 명령을 호출하거나 UI 스레드로 Invoke 해도 교착되지 않는다.</para>
         /// </summary>
         public event EventHandler ErrorOccurred;
         private void ErrorOccurredEvent()
         {
-            if (ErrorOccurred != null)
+            EventHandler handler = ErrorOccurred;
+            if (handler != null)
             {
-                ErrorOccurred(this, EventArgs.Empty);
+                handler(this, EventArgs.Empty);
             }
         }
 
@@ -353,7 +395,13 @@ namespace LumosityXMLInterface
         /// </summary>
         public string[] AvailableEvaluations
         {
-            get { return _dicAvailableEval.Keys.ToArray(); }
+            get
+            {
+                lock (_evalLock)
+                {
+                    return _dicAvailableEval.Keys.ToArray();
+                }
+            }
         }
 
         /// <summary>
@@ -361,7 +409,13 @@ namespace LumosityXMLInterface
         /// </summary>
         public string[] UseEvaluations
         {
-            get { return _dicUseEval.Keys.ToArray(); }
+            get
+            {
+                lock (_evalLock)
+                {
+                    return _dicUseEval.Keys.ToArray();
+                }
+            }
         }
 
         /// <summary>
@@ -435,9 +489,7 @@ namespace LumosityXMLInterface
                     xSettings.Add(xGeneral);
                     xSendRoot.Add(xSettings);
 
-                    SendData(null, xSendRoot.ToString(), "setting general grabmode");
-
-                    if (CmdWait())
+                    if (SendAndWait(xSendRoot.ToString(), "setting general grabmode"))
                     {
                         _nGrabMode = value;
                     }
@@ -707,9 +759,7 @@ namespace LumosityXMLInterface
                     xSettings.Add(xCam);
                     xSendRoot.Add(xSettings);
 
-                    SendData(null, xSendRoot.ToString(), "settings camera gain");
-
-                    CmdWait();
+                    SendAndWait(xSendRoot.ToString(), "settings camera gain");
                 }
             }
         }
@@ -748,9 +798,7 @@ namespace LumosityXMLInterface
                     xSettings.Add(xCam);
                     xSendRoot.Add(xSettings);
 
-                    SendData(null, xSendRoot.ToString(), "settings camera exposure");
-
-                    CmdWait();
+                    SendAndWait(xSendRoot.ToString(), "settings camera exposure");
                 }
             }
         }
@@ -789,9 +837,7 @@ namespace LumosityXMLInterface
                     xSettings.Add(xCam);
                     xSendRoot.Add(xSettings);
 
-                    SendData(null, xSendRoot.ToString(), "settings camera triggerdelay");
-
-                    CmdWait();
+                    SendAndWait(xSendRoot.ToString(), "settings camera triggerdelay");
                 }
             }
         }
@@ -827,9 +873,7 @@ namespace LumosityXMLInterface
                         xSettings.Add(xCam);
                         xSendRoot.Add(xSettings);
 
-                        SendData(null, xSendRoot.ToString(), "settings camera autocontrol");
-
-                        CmdWait();
+                        SendAndWait(xSendRoot.ToString(), "settings camera autocontrol");
                     }
                 }
             }
@@ -1430,42 +1474,23 @@ namespace LumosityXMLInterface
         /// <summary>
         /// Image correction의 Mode
         /// </summary>
-        public ModeBackgroundImageCorrection BackgourndMode
+        public ModeBackgroundImageCorrection BackgroundMode
         {
             get => _backgroundMode;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", value.ToString().ToLower()));
-                switch (value)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackImageEnable));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", _nCornerOverlaySpan));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConerEnable));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConstantEnable));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(value);
             }
+        }
+
+        /// <summary>
+        /// Image correction의 Mode (오타가 있는 이전 이름. <see cref="BackgroundMode"/>를 사용)
+        /// </summary>
+        [Obsolete("BackgroundMode 를 사용하십시오. (Use BackgroundMode instead.)")]
+        public ModeBackgroundImageCorrection BackgourndMode
+        {
+            get => BackgroundMode;
+            set => BackgroundMode = value;
         }
 
         /// <summary>
@@ -1476,36 +1501,7 @@ namespace LumosityXMLInterface
             get => _bIsBackImageEnable;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", _nCornerOverlaySpan));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, enable: value);
             }
         }
 
@@ -1517,36 +1513,7 @@ namespace LumosityXMLInterface
             get => _nBackImageAcquireFrames;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", value));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackImageEnable));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", _nCornerOverlaySpan));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConerEnable));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConstantEnable));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, imageFrames: value);
             }
         }
 
@@ -1558,36 +1525,7 @@ namespace LumosityXMLInterface
             get => _bIsBackConerEnable;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", _nCornerOverlaySpan));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, enable: value);
             }
         }
 
@@ -1599,36 +1537,7 @@ namespace LumosityXMLInterface
             get => _nCornerOverlaySpan;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackImageEnable));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", value));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConerEnable));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConstantEnable));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, cornerSpan: value);
             }
         }
 
@@ -1640,78 +1549,30 @@ namespace LumosityXMLInterface
             get => _bIsOverlay;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackImageEnable));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", value));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConerEnable));
-                        xCorrection.Add(new XAttribute("overlay", value));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConstantEnable));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, overlay: value);
             }
         }
 
         /// <summary>
         /// Image correction의 Constant 활성/비활성
         /// </summary>
-        public bool BackgroundContantEnable
+        public bool BackgroundConstantEnable
         {
             get => _bIsBackConstantEnable;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", _nCornerOverlaySpan));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", _dBackConstant));
-                        xCorrection.Add(new XAttribute("enable", value));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, enable: value);
             }
+        }
+
+        /// <summary>
+        /// Image correction의 Constant 활성/비활성 (오타가 있는 이전 이름. <see cref="BackgroundConstantEnable"/>를 사용)
+        /// </summary>
+        [Obsolete("BackgroundConstantEnable 을 사용하십시오. (Use BackgroundConstantEnable instead.)")]
+        public bool BackgroundContantEnable
+        {
+            get => BackgroundConstantEnable;
+            set => BackgroundConstantEnable = value;
         }
 
         /// <summary>
@@ -1722,36 +1583,7 @@ namespace LumosityXMLInterface
             get => _dBackConstant;
             set
             {
-                XElement xSendRoot = new XElement("MLCommandSet");
-                XElement xSetting = new XElement("settings");
-                XElement xCorrection = new XElement("correction");
-
-                xCorrection.Add(new XAttribute("mode", _backgroundMode.ToString().ToLower()));
-                switch (_backgroundMode)
-                {
-                    case ModeBackgroundImageCorrection.IMAGE:
-                        xCorrection.Add(new XAttribute("value", _nBackImageAcquireFrames));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackImageEnable));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CORNER:
-                        xCorrection.Add(new XAttribute("value", _nCornerOverlaySpan));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConerEnable));
-                        xCorrection.Add(new XAttribute("overlay", _bIsOverlay));
-                        break;
-
-                    case ModeBackgroundImageCorrection.CONSTANT:
-                        xCorrection.Add(new XAttribute("value", value));
-                        xCorrection.Add(new XAttribute("enable", _bIsBackConstantEnable));
-                        break;
-                }
-
-                xSetting.Add(xCorrection);
-                xSendRoot.Add(xSetting);
-
-                SendData(null, xSendRoot.ToString(), "settings correction");
-
-                CmdWait();
+                SetSettingsCorrection(_backgroundMode, constant: value);
             }
         }
 
@@ -1872,7 +1704,7 @@ namespace LumosityXMLInterface
         }
 
         /// <summary>
-        /// Save image 프로토콜 Command의 Save한 이미지파일 경로
+        /// Load config 프로토콜 Command(<see cref="LoadConfigFile"/>)로 Load한 설정파일 경로
         /// </summary>
         public string LoadedConfPath
         {
@@ -1881,7 +1713,7 @@ namespace LumosityXMLInterface
 
 
         /// <summary>
-        /// Save image 프로토콜 Command의 Save한 이미지파일 경로
+        /// Save config 프로토콜 Command(<see cref="SaveConfigFile"/>)로 Save한 설정파일 경로
         /// </summary>
         public string SavedConfPath
         {
@@ -1915,10 +1747,14 @@ namespace LumosityXMLInterface
             _strIpAddr = ip;
             _nPort = port;
             _nTimeOut = timeout;
+            Interlocked.Exchange(ref _nDisconnectNotified, 0);
             _mlxSock.StartConnect(_strIpAddr, _nPort, OnDataReceive, _nTimeOut);
 
             stopwatch.Start();
-            while (stopwatch.ElapsedMilliseconds < timeout && !_mlxSock.IsConnected)
+            // 연결 거부 등으로 시도가 먼저 끝나면(Connecting 이 아니게 되면) timeout 까지 기다리지 않고 바로 반환한다.
+            while (stopwatch.ElapsedMilliseconds < timeout
+                   && !_mlxSock.IsConnected
+                   && _mlxSock.CommStatus == ClientSocket.ClientStatus.Connecting)
             {
                 Thread.Sleep(10);
             }
@@ -1942,16 +1778,24 @@ namespace LumosityXMLInterface
         /// 연결된 Lumosity의 전체 정보(info tag)를 가져온다.
         /// </summary>
         /// <returns>Command info의 정상적인 Data send/recieve 성공여부</returns>
+        [Obsolete("CmdGetInformation 을 사용하십시오. (Use CmdGetInformation instead.)")]
         public bool CmdGetInfomation()
+        {
+            return CmdGetInformation();
+        }
+
+        /// <summary>
+        /// 연결된 Lumosity의 전체 정보(info tag)를 가져온다.
+        /// </summary>
+        /// <returns>Command info의 정상적인 Data send/recieve 성공여부</returns>
+        public bool CmdGetInformation()
         {
             if (_mlxSock.IsConnected)
             {
                 XElement xSendRoot = new XElement("MLCommandSet");
                 xSendRoot.Add(new XElement("info"));
 
-                SendData(null, xSendRoot.ToString(), "info");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "info");
             }
 
             return false;
@@ -1973,9 +1817,7 @@ namespace LumosityXMLInterface
                 xAcq.Add(xAcqMode);
                 xSendRoot.Add(xAcq);
 
-                SendData(null, xSendRoot.ToString(), "acquisition start");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "acquisition start");
             }
 
             return false;
@@ -1997,9 +1839,7 @@ namespace LumosityXMLInterface
                 xAcq.Add(xAcqMode);
                 xSendRoot.Add(xAcq);
 
-                SendData(null, xSendRoot.ToString(), "acquisition stop");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "acquisition stop");
             }
 
             return false;
@@ -2021,9 +1861,7 @@ namespace LumosityXMLInterface
                 xAcq.Add(xAcqMode);
                 xSendRoot.Add(xAcq);
 
-                SendData(null, xSendRoot.ToString(), "acquisition background");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "acquisition background");
             }
 
             return false;
@@ -2035,11 +1873,20 @@ namespace LumosityXMLInterface
         /// <param name="evaluationName">사용 가능 Evaluation 항목 이름</param>
         public void AddUseEvaluation(string evaluationName)
         {
-            if (_mlxSock != null && _mlxSock.IsConnected)
+            if (_mlxSock != null && _mlxSock.IsConnected && evaluationName != null)
             {
-                if (!_dicUseEval.ContainsKey(evaluationName))
+                bool added = false;
+                lock (_evalLock)
                 {
-                    _dicUseEval.Add(evaluationName, new EvaluationDataSet(string.Empty, string.Empty));
+                    if (!_dicUseEval.ContainsKey(evaluationName))
+                    {
+                        _dicUseEval.Add(evaluationName, new EvaluationDataSet(string.Empty, string.Empty));
+                        added = true;
+                    }
+                }
+
+                if (added)
+                {
                     SendEvaluationItem();
                 }
             }
@@ -2051,11 +1898,16 @@ namespace LumosityXMLInterface
         /// <param name="evaluationName">사용중인 Evaluation에서 제거할 항목 이름</param>
         public void RemoveUseEvaluation(string evaluationName)
         {
-            if (_mlxSock != null && _mlxSock.IsConnected)
+            if (_mlxSock != null && _mlxSock.IsConnected && evaluationName != null)
             {
-                if (_dicUseEval.ContainsKey(evaluationName))
+                bool removed;
+                lock (_evalLock)
                 {
-                    _dicUseEval.Remove(evaluationName);
+                    removed = _dicUseEval.Remove(evaluationName);
+                }
+
+                if (removed)
+                {
                     SendEvaluationItem();
                 }
             }
@@ -2068,7 +1920,10 @@ namespace LumosityXMLInterface
         {
             if (_mlxSock != null && _mlxSock.IsConnected)
             {
-                _dicUseEval.Clear();
+                lock (_evalLock)
+                {
+                    _dicUseEval.Clear();
+                }
                 SendEvaluationItem();
             }
         }
@@ -2077,10 +1932,24 @@ namespace LumosityXMLInterface
         /// AvailableEvaluations(사용가능 Eavaluation)의 설명을 가져옴
         /// </summary>
         /// <param name="evaluationName">사용 가능 Evaluation 항목 이름</param>
-        /// <returns>해당 Evaluation의 설명</returns>
+        /// <returns>해당 Evaluation의 설명 (없는 항목이면 빈 문자열)</returns>
         public string GetEvaluationDescription(string evaluationName)
         {
-            return _dicAvailableEval[evaluationName];
+            if (evaluationName == null)
+            {
+                return string.Empty;
+            }
+
+            lock (_evalLock)
+            {
+                string desc;
+                if (_dicAvailableEval.TryGetValue(evaluationName, out desc) && desc != null)
+                {
+                    return desc;
+                }
+            }
+
+            return string.Empty;
         }
 
         /// <summary>
@@ -2090,14 +1959,19 @@ namespace LumosityXMLInterface
         /// <returns>evaluationName 에 대한 EvaluationDataSet 결과</returns>
         public EvaluationDataSet GetEvaluationResult(string evaluationName)
         {
-            if (_dicUseEval.ContainsKey(evaluationName))
+            if (evaluationName != null)
             {
-                return _dicUseEval[evaluationName];
+                lock (_evalLock)
+                {
+                    EvaluationDataSet dataSet;
+                    if (_dicUseEval.TryGetValue(evaluationName, out dataSet))
+                    {
+                        return dataSet;
+                    }
+                }
             }
-            else
-            {
-                return new EvaluationDataSet(string.Empty, string.Empty);
-            }
+
+            return new EvaluationDataSet(string.Empty, string.Empty);
         }
 
         /// <summary>
@@ -2117,9 +1991,7 @@ namespace LumosityXMLInterface
                 xFrame.Add(xLoadImg);
                 xSendRoot.Add(xFrame);
 
-                SendData(null, xSendRoot.ToString(), "frame loadImage");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "frame loadImage");
             }
 
             return false;
@@ -2142,9 +2014,7 @@ namespace LumosityXMLInterface
                 xFrame.Add(xSaveImg);
                 xSendRoot.Add(xFrame);
 
-                SendData(null, xSendRoot.ToString(), "frame saveImage");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "frame saveImage");
             }
 
             return false;
@@ -2158,9 +2028,8 @@ namespace LumosityXMLInterface
         {
             if (IsConnected)
             {
-                SetFrameCrossSection(_bFrameCrossSection, _nFrameCrossSecRow, _nFrameCrossSecCol, _bFrameCrossSecAuto, true);
-
-                return CmdWait();
+                // SetFrameCrossSection 이 내부에서 응답을 기다리므로 그 결과를 그대로 반환한다.
+                return SetFrameCrossSection(_bFrameCrossSection, _nFrameCrossSecRow, _nFrameCrossSecCol, _bFrameCrossSecAuto, true);
             }
 
             return false;
@@ -2174,9 +2043,8 @@ namespace LumosityXMLInterface
         {
             if (IsConnected)
             {
-                SetFrameBeamSection(_bFrameBeamSection, _nFrameBeamSecRow, _nFrameBeamSecCol, _bFrameBeamSecAuto, _dFrameBeamSecAngle, true);
-
-                return CmdWait();
+                // SetFrameBeamSection 이 내부에서 응답을 기다리므로 그 결과를 그대로 반환한다.
+                return SetFrameBeamSection(_bFrameBeamSection, _nFrameBeamSecRow, _nFrameBeamSecCol, _bFrameBeamSecAuto, _dFrameBeamSecAngle, true);
             }
 
             return false;
@@ -2195,8 +2063,7 @@ namespace LumosityXMLInterface
                 XElement xExit = new XElement("exitApp");
                 xApplication.Add(xExit);
                 xSendRoot.Add(xApplication);
-                SendData(null, xSendRoot.ToString(), "application exitApp");
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "application exitApp");
             }
             return false;
         }
@@ -2214,9 +2081,7 @@ namespace LumosityXMLInterface
             xSettings.Add(xGeneral);
             xSendRoot.Add(xSettings);
 
-            SendData(null, xSendRoot.ToString(), "setting general floatingaverage");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "setting general floatingaverage");
         }
 
         private bool SetSettingGeneralNumber(int numberRestric, bool enable)
@@ -2232,9 +2097,7 @@ namespace LumosityXMLInterface
             xSettings.Add(xGeneral);
             xSendRoot.Add(xSettings);
 
-            SendData(null, xSendRoot.ToString(), "setting general numberrestriction");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "setting general numberrestriction");
         }
 
         private bool SetSettingGeneralBlur(BlurMode blurMode, bool enable, int kernel = -1)
@@ -2268,9 +2131,48 @@ namespace LumosityXMLInterface
             xSettings.Add(xGeneral);
             xSendRoot.Add(xSettings);
 
-            SendData(null, xSendRoot.ToString(), "setting general blur");
+            return SendAndWait(xSendRoot.ToString(), "setting general blur");
+        }
 
-            return CmdWait();
+        /// <summary>
+        /// settings correction 명령 전송. 인자로 준 값만 바꾸고 나머지는 현재 값을 그대로 보낸다.
+        /// enable 은 지정한 mode 의 활성 여부에 들어간다.
+        /// </summary>
+        private bool SetSettingsCorrection(ModeBackgroundImageCorrection mode,
+                                           bool? enable = null,
+                                           int? imageFrames = null,
+                                           int? cornerSpan = null,
+                                           bool? overlay = null,
+                                           double? constant = null)
+        {
+            XElement xSendRoot = new XElement("MLCommandSet");
+            XElement xSetting = new XElement("settings");
+            XElement xCorrection = new XElement("correction");
+
+            xCorrection.Add(new XAttribute("mode", mode.ToString().ToLower()));
+            switch (mode)
+            {
+                case ModeBackgroundImageCorrection.IMAGE:
+                    xCorrection.Add(new XAttribute("value", imageFrames ?? _nBackImageAcquireFrames));
+                    xCorrection.Add(new XAttribute("enable", enable ?? _bIsBackImageEnable));
+                    break;
+
+                case ModeBackgroundImageCorrection.CORNER:
+                    xCorrection.Add(new XAttribute("value", cornerSpan ?? _nCornerOverlaySpan));
+                    xCorrection.Add(new XAttribute("enable", enable ?? _bIsBackConerEnable));
+                    xCorrection.Add(new XAttribute("overlay", overlay ?? _bIsOverlay));
+                    break;
+
+                case ModeBackgroundImageCorrection.CONSTANT:
+                    xCorrection.Add(new XAttribute("value", constant ?? _dBackConstant));
+                    xCorrection.Add(new XAttribute("enable", enable ?? _bIsBackConstantEnable));
+                    break;
+            }
+
+            xSetting.Add(xCorrection);
+            xSendRoot.Add(xSetting);
+
+            return SendAndWait(xSendRoot.ToString(), "settings correction");
         }
 
         private bool SetSettingsCameraROI(int offsetX, int offsetY, int width, int height)
@@ -2288,9 +2190,7 @@ namespace LumosityXMLInterface
             xSettings.Add(xCamera);
             xSendRoot.Add(xSettings);
 
-            SendData(null, xSendRoot.ToString(), "settings camera ROI");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "settings camera ROI");
         }
 
         private bool SetFrameROI(bool active, FrameROIMode mode, FrameROIShape shape, int left, int top, int width, int height)
@@ -2308,9 +2208,7 @@ namespace LumosityXMLInterface
             xFrame.Add(xROI);
             xSendRoot.Add(xFrame);
 
-            SendData(null, xSendRoot.ToString(), "frame ROI");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "frame ROI");
         }
 
         private bool SetFrameCrossSection(bool active, int row, int col, bool autoCenter, bool posCenter = false)
@@ -2338,9 +2236,7 @@ namespace LumosityXMLInterface
             xFrame.Add(xCrossSec);
             xSendRoot.Add(xFrame);
 
-            SendData(null, xSendRoot.ToString(), "frame CrossSections");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "frame CrossSections");
         }
 
         private bool SetFrameBeamSection(bool active, int row, int col, bool autoCenter, double angle, bool posCenter = false)
@@ -2369,9 +2265,7 @@ namespace LumosityXMLInterface
             xFrame.Add(xBeamSec);
             xSendRoot.Add(xFrame);
 
-            SendData(null, xSendRoot.ToString(), "frame BeamSections");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "frame BeamSections");
         }
 
         private bool SetFrameSecBorder(string kindOfSection, FrameSectionBorderMode mode, string type, double refVal, int refOffset, double left, double right)
@@ -2400,9 +2294,7 @@ namespace LumosityXMLInterface
             xFrame.Add(xCrossSec);
             xSendRoot.Add(xFrame);
 
-            SendData(null, xSendRoot.ToString(), "frame Sections Border");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "frame Sections Border");
         }
 
         private bool SetEvaluationGetFrame(bool active, int scale, GetFrameFormat format)
@@ -2424,19 +2316,33 @@ namespace LumosityXMLInterface
             xEvaluation.Add(xGetFrame);
             xSendRoot.Add(xEvaluation);
 
-            SendData(null, xSendRoot.ToString(), "evaluation getFrame");
-
-            return CmdWait();
+            return SendAndWait(xSendRoot.ToString(), "evaluation getFrame");
         }
 
         private void SendEvaluationItem()
+        {
+            // evaluation 과 getFrame 두 명령을 다른 스레드의 명령이 끼어들지 않게 한 묶음으로 보낸다.
+            RunSerialized(() =>
+            {
+                SendEvaluationItemCore();
+                return true;
+            });
+        }
+
+        private void SendEvaluationItemCore()
         {
             if (IsConnected)
             {
                 XElement xSendRoot = new XElement("MLCommandSet");
                 XElement xEvaluation = new XElement("evaluation");
 
-                int evalCount = _dicUseEval.Count;
+                string[] evalNames;
+                lock (_evalLock)
+                {
+                    evalNames = _dicUseEval.Keys.ToArray();
+                }
+
+                int evalCount = evalNames.Length;
                 if (evalCount > 0)
                 {
                     xEvaluation.Add(new XAttribute("continuous", _bIsContinuous));
@@ -2448,10 +2354,8 @@ namespace LumosityXMLInterface
 
                     XElement xResults = new XElement("results");
 
-                    IDictionaryEnumerator enEvals = _dicUseEval.GetEnumerator();
-                    while (enEvals.MoveNext())
+                    foreach (string evalName in evalNames)
                     {
-                        string evalName = enEvals.Key.ToString();
                         XElement xItem = new XElement("item");
                         xItem.Add(new XAttribute("name", evalName));
                         xResults.Add(xItem);
@@ -2466,9 +2370,7 @@ namespace LumosityXMLInterface
 
                 xSendRoot.Add(xEvaluation);
 
-                SendData(null, xSendRoot.ToString(), "evaluation");
-
-                CmdWait();
+                SendAndWait(xSendRoot.ToString(), "evaluation");
 
                 if (_bGetFrameActive)
                 {
@@ -2478,25 +2380,120 @@ namespace LumosityXMLInterface
         }
 
 
+        /// <summary>
+        /// 현재 스레드가 이 인스턴스의 수신 처리(OnDataReceive / 끊김 알림) 중인지 표시.
+        /// 수신 스레드에서는 응답을 받을 수 없으므로 명령을 기다리지 않는다.
+        /// </summary>
+        [ThreadStatic]
+        private static XMLInterface t_receivingInstance;
+
+        private bool IsOnReceiveThread
+        {
+            get { return ReferenceEquals(t_receivingInstance, this); }
+        }
+
+        /// <summary>
+        /// 명령 하나를 보내고 응답을 기다린다. 전송부터 대기 종료까지 _cmdLock 으로 직렬화한다.
+        /// 수신 스레드(FrameEvaluations / Disconnected 핸들러 안)에서 불리면 응답을 받을 수 없으므로
+        /// 기다리지 않고 요청만 보낸 뒤 false 를 반환한다.
+        /// </summary>
+        private bool SendAndWait(string xmlData, string cmd)
+        {
+            if (IsOnReceiveThread)
+            {
+                SendRaw(xmlData);
+                return false;
+            }
+
+            return RunSerialized(() =>
+            {
+                SendData(null, xmlData, cmd);
+                return CmdWait();
+            });
+        }
+
+        /// <summary>
+        /// _cmdLock 을 잡고 body 를 실행한다. (같은 스레드 재진입 허용)
+        /// 그 사이 생긴 ErrorOccurred 이벤트는 가장 바깥 lock 을 놓은 뒤에 발생시켜,
+        /// 핸들러가 UI 스레드로 Invoke 해도 교착이 생기지 않게 한다.
+        /// </summary>
+        private T RunSerialized<T>(Func<T> body)
+        {
+            if (IsOnReceiveThread)
+            {
+                // 수신 스레드가 lock 을 기다리면 다른 스레드의 응답 처리가 막히므로 lock 없이 실행한다.
+                // (내부의 SendAndWait 는 기다리지 않고 요청만 보낸다)
+                return body();
+            }
+
+            T result;
+            int errorEvents = 0;
+            lock (_cmdLock)
+            {
+                _nCmdDepth++;
+                try
+                {
+                    result = body();
+                }
+                finally
+                {
+                    _nCmdDepth--;
+                    if (_nCmdDepth == 0)
+                    {
+                        errorEvents = _nPendingErrorEvents;
+                        _nPendingErrorEvents = 0;
+                    }
+                }
+            }
+
+            for (int i = 0; i < errorEvents; i++)
+            {
+                ErrorOccurredEvent();
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// 대기 상태를 건드리지 않고 요청만 보낸다.
+        /// </summary>
+        private void SendRaw(string xmlData)
+        {
+            if (IsConnected)
+            {
+                string dat = string.Format("{0}\r\n{1}\r\n", "<?xml version='1.0' encoding='" + _mlxSock.EncodingType + "'?>", xmlData);
+                _mlxSock.Send(null, dat);
+            }
+        }
+
+        // _cmdLock 안에서만 호출한다.
         private void SendData(object sender, string xmlData, string cmd = "")
         {
             if (IsConnected)
             {
                 _strError = string.Empty;
+                _bCmdFailed = false;
 
                 if (cmd != "")
                 {
                     _receiveDone.Reset();
                 }
                 _currCmd = cmd;
+                // 응답이 CmdWait 보다 먼저 도착해 _currCmd 가 비워져도 대기 결과를 확인할 수 있도록 따로 기록한다.
+                _bCmdSent = cmd != "";
 
                 //string dat = string.Format("{0}\r\n{1}\r\n", "<?xml version='1.0' encoding='ISO-8859-1'?>", xmlData);
                 string dat = string.Format("{0}\r\n{1}\r\n", "<?xml version='1.0' encoding='" + _mlxSock.EncodingType + "'?>", xmlData);
 
                 _mlxSock.Send(null, dat);
             }
+            else
+            {
+                _bCmdSent = false;
+            }
         }
 
+        // _cmdLock 안에서만 호출한다. ErrorOccurred 는 RunSerialized 가 lock 을 놓은 뒤 발생시킨다.
         private bool CmdWait(int timeout = -9999)
         {
             if (timeout == -9999)
@@ -2505,16 +2502,22 @@ namespace LumosityXMLInterface
             }
 
             bool ret = false;
-            if (_currCmd != "")
+            if (_bCmdSent)
             {
                 ret = _receiveDone.Wait(timeout);
+                if (ret && _bCmdFailed)
+                {
+                    // 본체가 에러 응답을 보냈거나 연결이 끊어짐
+                    ret = false;
+                }
+
                 if (!ret)
                 {
                     if (string.IsNullOrEmpty(_strError))
                     {
                         _strError = "TimeOut response.";
                     }
-                    ErrorOccurredEvent();
+                    _nPendingErrorEvents++;
                 }
             }
             else
@@ -2523,12 +2526,19 @@ namespace LumosityXMLInterface
                 _strError = string.Empty;
             }
 
+            _bCmdSent = false;
             _currCmd = string.Empty;
             return ret;
         }
 
         private void CmdCheckSet(string cmd)
         {
+            // 대기 중인 명령의 에러가 든 메시지를 파싱하는 동안에는 성공으로 풀지 않는다. (수신 스레드 전용 플래그)
+            if (_bSuppressCheckSet)
+            {
+                return;
+            }
+
             if (_currCmd == cmd)
             {
                 _currCmd = string.Empty;
@@ -2536,7 +2546,209 @@ namespace LumosityXMLInterface
             }
         }
 
+        /// <summary>
+        /// 응답을 기다리는 명령이 있으면 실패로 처리하고 대기를 바로 끝낸다.
+        /// expectedCmd 를 주면 대기 중인 명령이 그것일 때만 처리한다.
+        /// </summary>
+        private void FailPendingCommand(string message, string expectedCmd = null)
+        {
+            string pending = _currCmd;
+            if (!string.IsNullOrEmpty(pending) && (expectedCmd == null || pending == expectedCmd))
+            {
+                _strError = message;
+                _bCmdFailed = true;
+                _currCmd = string.Empty;
+                _receiveDone.Set();
+            }
+        }
+
+        /// <summary>
+        /// 본체 응답에서 에러 내용을 찾는다.
+        /// 본체는 &lt;error&gt; 자식 요소 또는 error 속성으로 에러를 알린다.
+        /// cameraStatus 는 명령과 무관하게 오는 상태 알림이므로 제외한다.
+        /// </summary>
+        /// <returns>에러가 없으면 null</returns>
+        private static string FindErrorMessage(XElement xRoot)
+        {
+            bool isRootError;
+            HashSet<string> families;
+            return FindErrorMessage(xRoot, out isRootError, out families);
+        }
+
+        /// <summary>
+        /// 본체 응답에서 에러 내용과, 에러가 들어 있는 최상위 요소 이름(계열)을 찾는다.
+        /// 본체 응답의 최상위 요소는 요청의 최상위 요소와 같다
+        /// (info / acquisition / settings / evaluation / frame / application / saveConfig / loadConfig).
+        /// 루트 바로 아래의 &lt;error&gt; 는 XML 파싱 실패나 알 수 없는 태그일 때 오므로 isRootError 로 따로 알린다.
+        /// </summary>
+        private static string FindErrorMessage(XElement xRoot, out bool isRootError, out HashSet<string> families)
+        {
+            List<string> messages = new List<string>();
+            isRootError = false;
+            families = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (XElement xEl in xRoot.DescendantsAndSelf())
+            {
+                if (xEl.AncestorsAndSelf().Any(a => a.Name.LocalName == "cameraStatus"))
+                {
+                    continue;
+                }
+
+                // xEl 이 속한 최상위 요소 (루트 자신이면 null)
+                XElement xTop = xEl == xRoot ? null : xEl.AncestorsAndSelf().First(a => a.Parent == xRoot);
+
+                if (xEl != xRoot && xEl.Name.LocalName == "error")
+                {
+                    string text = xEl.Value.Trim();
+                    messages.Add(text.Length > 0 ? text : "Unknown error.");
+
+                    if (xEl.Parent == xRoot)
+                    {
+                        isRootError = true;
+                    }
+                    else
+                    {
+                        families.Add(xTop.Name.LocalName);
+                    }
+                }
+
+                XAttribute xErrAttr = xEl.Attribute("error");
+                if (xErrAttr != null && !string.IsNullOrWhiteSpace(xErrAttr.Value))
+                {
+                    messages.Add(xErrAttr.Value.Trim());
+
+                    if (xTop == null)
+                    {
+                        isRootError = true;
+                    }
+                    else
+                    {
+                        families.Add(xTop.Name.LocalName);
+                    }
+                }
+            }
+
+            if (messages.Count == 0)
+            {
+                return null;
+            }
+
+            return string.Join(" / ", messages.Distinct());
+        }
+
+        /// <summary>
+        /// 대기 명령 이름(_currCmd)이 속한 응답 최상위 요소 이름.
+        /// 예: "setting general blur" / "settings camera gain" → "settings", "frame ROI" → "frame", "saveConfig" → "saveConfig"
+        /// </summary>
+        private static string CommandFamily(string cmd)
+        {
+            if (string.IsNullOrEmpty(cmd))
+            {
+                return string.Empty;
+            }
+
+            string first = cmd.Split(' ')[0];
+            return first == "setting" ? "settings" : first;
+        }
+
+        /// <summary>
+        /// info 의 border_horizontal / border_vertical / border_long / border_short 를 읽는다.
+        /// mode 는 항상 반영하고, left / right 는 manual 일 때만 반영한다.
+        /// (reference 일 때 본체가 보내는 left / right 는 기준값으로 계산된 위치라 수동 경계 값과 의미가 다르다.)
+        /// 없는 속성은 기존 값을 그대로 둔다.
+        /// </summary>
+        private static void ParseSectionBorder(XElement xBorder, ref FrameSectionBorderMode mode, ref double left, ref double right)
+        {
+            if (xBorder == null)
+            {
+                return;
+            }
+
+            XAttribute xMode = xBorder.Attribute("mode");
+            if (xMode != null)
+            {
+                if (xMode.Value == "manual")
+                {
+                    mode = FrameSectionBorderMode.MANUAL;
+                }
+                else if (xMode.Value == "reference")
+                {
+                    mode = FrameSectionBorderMode.REFERENCE;
+                }
+            }
+
+            if (mode != FrameSectionBorderMode.MANUAL)
+            {
+                return;
+            }
+
+            double value;
+            XAttribute xAttr = xBorder.Attribute("left");
+            if (xAttr != null && TryParseDouble(xAttr.Value, out value))
+            {
+                left = value;
+            }
+
+            xAttr = xBorder.Attribute("right");
+            if (xAttr != null && TryParseDouble(xAttr.Value, out value))
+            {
+                right = value;
+            }
+        }
+
+        private static bool TryParseGrabMode(string value, out GrabMode mode)
+        {
+            mode = GrabMode.Continuous;
+            if (value == null)
+            {
+                return false;
+            }
+
+            // 본체 info 는 "snapShot", settings 응답은 "snapshot" 으로 보내므로 대소문자를 구분하지 않는다.
+            switch (value.Trim().ToLowerInvariant())
+            {
+                case "grab":
+                    mode = GrabMode.Continuous;
+                    return true;
+
+                case "snapshot":
+                    mode = GrabMode.SnapShot;
+                    return true;
+
+                case "externalgrab":
+                    mode = GrabMode.ExternalTriggered;
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static double ParseDouble(string value)
+        {
+            return Convert.ToDouble(value, CultureInfo.InvariantCulture);
+        }
+
+        private static bool TryParseDouble(string value, out double result)
+        {
+            return double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result);
+        }
+
         private void OnDataReceive(Socket handler, string data)
+        {
+            // 이 스레드가 수신 처리 중임을 표시한다. (핸들러 안에서 명령을 부르면 기다리지 않게)
+            XMLInterface prev = t_receivingInstance;
+            t_receivingInstance = this;
+            try
+            {
+                OnDataReceiveCore(handler, data);
+            }
+            finally
+            {
+                t_receivingInstance = prev;
+            }
+        }
+
+        private void OnDataReceiveCore(Socket handler, string data)
         {
             if (!_mlxSock.IsConnected)
             {
@@ -2551,6 +2763,11 @@ namespace LumosityXMLInterface
                 {
                     //Console.WriteLine(data);
                     XDocument xDoc = null;
+                    // 대기 명령의 실패 여부는 먼저 판단만 해 두고, 메시지 파싱이 끝난 뒤(finally) 대기를 푼다.
+                    // 그래야 호출자가 false 를 받은 시점에 프로퍼티가 이미 갱신돼 있다.
+                    string errorMessage = null;
+                    string pendingCmd = null;
+                    bool failsPending = false;
                     try
                     {
                         xDoc = XDocument.Parse(data);
@@ -2558,6 +2775,20 @@ namespace LumosityXMLInterface
                         {
                             XElement xRoot = xDoc.Root;
                             XElement xTmp = null;
+
+                            #region error
+                            // 에러가 대기 중인 명령과 같은 계열(최상위 요소)이거나 루트 직속 <error> 일 때만 그 명령의 실패로 본다.
+                            // (타임아웃된 이전 명령의 에러가 늦게 와서 다른 계열의 대기 명령을 실패시키지 않게)
+                            bool isRootError;
+                            HashSet<string> errorFamilies;
+                            errorMessage = FindErrorMessage(xRoot, out isRootError, out errorFamilies);
+                            pendingCmd = _currCmd;
+                            if (errorMessage != null && !string.IsNullOrEmpty(pendingCmd))
+                            {
+                                failsPending = isRootError || errorFamilies.Contains(CommandFamily(pendingCmd));
+                            }
+                            _bSuppressCheckSet = failsPending;
+                            #endregion
 
                             #region Info
                             xTmp = xRoot.Element("info");
@@ -2581,21 +2812,18 @@ namespace LumosityXMLInterface
                                 XElement xResultInfo = xTmp.Element("result_info");
                                 if (xResultInfo != null && !xResultInfo.IsEmpty)
                                 {
-                                    _dicAvailableEval.Clear();
-
-                                    IEnumerator enXEl = xResultInfo.Elements().GetEnumerator();
-                                    while (enXEl.MoveNext())
+                                    lock (_evalLock)
                                     {
-                                        XElement xItem = (XElement)enXEl.Current;
-                                        if (xItem != null)
+                                        _dicAvailableEval.Clear();
+
+                                        foreach (XElement xItem in xResultInfo.Elements())
                                         {
                                             XAttribute xAttrName = xItem.Attribute("name");
                                             XAttribute xAttrDesc = xItem.Attribute("description");
                                             if (xAttrName != null && xAttrDesc != null)
                                             {
-                                                string strName = xAttrName.Value;
-                                                string strDesc = xAttrDesc.Value;
-                                                _dicAvailableEval.Add(strName, strDesc);
+                                                // 같은 name 이 두 번 와도 예외 없이 마지막 값으로 덮어쓴다.
+                                                _dicAvailableEval[xAttrName.Value] = xAttrDesc.Value;
                                             }
                                         }
                                     }
@@ -2636,13 +2864,13 @@ namespace LumosityXMLInterface
                                             xCameraItemAttTmp = xCameraItem.Attribute("pixel_height");
                                             if (xCameraItemAttTmp != null)
                                             {
-                                                _dCamPixelSizeHeight = Convert.ToDouble(xCameraItemAttTmp.Value);
+                                                _dCamPixelSizeHeight = ParseDouble(xCameraItemAttTmp.Value);
                                             }
 
                                             xCameraItemAttTmp = xCameraItem.Attribute("pixel_width");
                                             if (xCameraItemAttTmp != null)
                                             {
-                                                _dCamPixelSizeWidth = Convert.ToDouble(xCameraItemAttTmp.Value);
+                                                _dCamPixelSizeWidth = ParseDouble(xCameraItemAttTmp.Value);
                                             }
 
                                             xCameraItemAttTmp = xCameraItem.Attribute("depth");
@@ -2654,7 +2882,7 @@ namespace LumosityXMLInterface
                                             xCameraItemAttTmp = xCameraItem.Attribute("magnification");
                                             if (xCameraItemAttTmp != null)
                                             {
-                                                _dCamMagnification = Convert.ToDouble(xCameraItemAttTmp.Value);
+                                                _dCamMagnification = ParseDouble(xCameraItemAttTmp.Value);
                                             }
 
                                             xCameraItemAttTmp = xCameraItem.Attribute("autoControl");
@@ -2733,19 +2961,19 @@ namespace LumosityXMLInterface
                                                     xCameraGainAttTmp = xCameraGain.Attribute("min");
                                                     if (xCameraGainAttTmp != null)
                                                     {
-                                                        _dCamGainMin = Convert.ToDouble(xCameraGainAttTmp.Value);
+                                                        _dCamGainMin = ParseDouble(xCameraGainAttTmp.Value);
                                                     }
 
                                                     xCameraGainAttTmp = xCameraGain.Attribute("max");
                                                     if (xCameraGainAttTmp != null)
                                                     {
-                                                        _dCamGainMax = Math.Truncate(Convert.ToDouble(xCameraGainAttTmp.Value) * 10) / 10;
+                                                        _dCamGainMax = Math.Truncate(ParseDouble(xCameraGainAttTmp.Value) * 10) / 10;
                                                     }
 
                                                     xCameraGainAttTmp = xCameraGain.Attribute("value");
                                                     if (xCameraGainAttTmp != null)
                                                     {
-                                                        _dCamGain = Convert.ToDouble(xCameraGainAttTmp.Value);
+                                                        _dCamGain = ParseDouble(xCameraGainAttTmp.Value);
                                                     }
                                                 }
                                             }
@@ -2764,19 +2992,19 @@ namespace LumosityXMLInterface
                                                     xCameraExposureAttTmp = xCameraExposure.Attribute("min");
                                                     if (xCameraExposureAttTmp != null)
                                                     {
-                                                        _dCamExposureMin = Convert.ToDouble(xCameraExposureAttTmp.Value);
+                                                        _dCamExposureMin = ParseDouble(xCameraExposureAttTmp.Value);
                                                     }
 
                                                     xCameraExposureAttTmp = xCameraExposure.Attribute("max");
                                                     if (xCameraExposureAttTmp != null)
                                                     {
-                                                        _dCamExporsureMax = Convert.ToDouble(xCameraExposureAttTmp.Value);
+                                                        _dCamExporsureMax = ParseDouble(xCameraExposureAttTmp.Value);
                                                     }
 
                                                     xCameraExposureAttTmp = xCameraExposure.Attribute("value");
                                                     if (xCameraExposureAttTmp != null)
                                                     {
-                                                        _dCamExposureTime = Convert.ToDouble(xCameraExposureAttTmp.Value);
+                                                        _dCamExposureTime = ParseDouble(xCameraExposureAttTmp.Value);
                                                     }
                                                 }
                                             }
@@ -2795,19 +3023,19 @@ namespace LumosityXMLInterface
                                                     xCameraTriggerDelayAttTmp = xCameraTriggerDelay.Attribute("min");
                                                     if (xCameraTriggerDelayAttTmp != null)
                                                     {
-                                                        _dCamTriggerDelayMin = Convert.ToDouble(xCameraTriggerDelayAttTmp.Value);
+                                                        _dCamTriggerDelayMin = ParseDouble(xCameraTriggerDelayAttTmp.Value);
                                                     }
 
                                                     xCameraTriggerDelayAttTmp = xCameraTriggerDelay.Attribute("max");
                                                     if (xCameraTriggerDelayAttTmp != null)
                                                     {
-                                                        _dCamTriggerDelayMax = Convert.ToDouble(xCameraTriggerDelayAttTmp.Value);
+                                                        _dCamTriggerDelayMax = ParseDouble(xCameraTriggerDelayAttTmp.Value);
                                                     }
 
                                                     xCameraTriggerDelayAttTmp = xCameraTriggerDelay.Attribute("value");
                                                     if (xCameraTriggerDelayAttTmp != null)
                                                     {
-                                                        _dCamTriggerDelay = Convert.ToDouble(xCameraTriggerDelayAttTmp.Value);
+                                                        _dCamTriggerDelay = ParseDouble(xCameraTriggerDelayAttTmp.Value);
                                                     }
                                                 }
                                             }
@@ -2819,26 +3047,16 @@ namespace LumosityXMLInterface
                                 if (xGeneralInfo != null && !xGeneralInfo.IsEmpty)
                                 {
                                     XElement xGrabModeInfo = xGeneralInfo.Element("grabMode_info");
-                                    if (xGrabModeInfo != null && !xGrabModeInfo.IsEmpty)
+                                    // 본체는 <grabMode_info mode="grab|snapShot|externalGrab"/> 처럼 속성만 있는 빈 요소로 보낸다.
+                                    if (xGrabModeInfo != null)
                                     {
-                                        if (xGrabModeInfo.HasAttributes)
+                                        XAttribute xGrabModeInfoAttTmp = xGrabModeInfo.Attribute("mode");
+                                        if (xGrabModeInfoAttTmp != null)
                                         {
-                                            XAttribute xGrabModeInfoAttTmp = xGrabModeInfo.Attribute("available");
-
-                                            string grabMode = xGrabModeInfoAttTmp.Value;
-                                            switch (grabMode)
+                                            GrabMode grabMode;
+                                            if (TryParseGrabMode(xGrabModeInfoAttTmp.Value, out grabMode))
                                             {
-                                                case "grab":
-                                                    _nGrabMode = GrabMode.Continuous;
-                                                    break;
-
-                                                case "snapShot":
-                                                    _nGrabMode = GrabMode.SnapShot;
-                                                    break;
-
-                                                case "externalGrab":
-                                                    _nGrabMode = GrabMode.ExternalTriggered;
-                                                    break;
+                                                _nGrabMode = grabMode;
                                             }
                                         }
                                     }
@@ -3068,7 +3286,7 @@ namespace LumosityXMLInterface
                                                     case ModeBackgroundImageCorrection.CONSTANT:
                                                         {
                                                             double value = double.NaN;
-                                                            if (double.TryParse(xBackgroundInfoAttTmp.Value, out value))
+                                                            if (TryParseDouble(xBackgroundInfoAttTmp.Value, out value))
                                                             {
                                                                 _dBackConstant = value;
                                                             }
@@ -3155,7 +3373,7 @@ namespace LumosityXMLInterface
                                                 if (xConstant != null)
                                                 {
                                                     double value = double.NaN;
-                                                    if (double.TryParse(xConstant.Value, out value))
+                                                    if (TryParseDouble(xConstant.Value, out value))
                                                     {
                                                         _dBackConstant = value;
                                                     }
@@ -3199,7 +3417,7 @@ namespace LumosityXMLInterface
                                                 }
                                             }
 
-                                            xROIInfoAtTmp = xROIInfo.Attribute("mode");
+                                            xROIInfoAtTmp = xROIInfo.Attribute("shape");
                                             if (xROIInfoAtTmp != null)
                                             {
                                                 string shape = xROIInfoAtTmp.Value;
@@ -3293,6 +3511,10 @@ namespace LumosityXMLInterface
                                                     _bFrameCrossSecAuto = true;
                                                 }
                                             }
+
+                                            // border_horizontal / border_vertical : mode 와 (manual 일 때) left / right
+                                            ParseSectionBorder(xCrossSecInfo.Element("border_horizontal"), ref _frameCrossSecsHorBorderMode, ref _dFrameCrossSecsHorLeft, ref _dFrameCrossSecsHorRight);
+                                            ParseSectionBorder(xCrossSecInfo.Element("border_vertical"), ref _frameCrossSecsVerBorderMode, ref _dFrameCrossSecsVerLeft, ref _dFrameCrossSecsVerRight);
                                         }
                                     }
 
@@ -3332,6 +3554,16 @@ namespace LumosityXMLInterface
                                                     _bFrameBeamSecAuto = true;
                                                 }
                                             }
+
+                                            xBeamSecInfoAtTmp = xBeamSecInfo.Attribute("angle");
+                                            double angle;
+                                            if (xBeamSecInfoAtTmp != null && TryParseDouble(xBeamSecInfoAtTmp.Value, out angle))
+                                            {
+                                                _dFrameBeamSecAngle = angle;
+                                            }
+
+                                            ParseSectionBorder(xBeamSecInfo.Element("border_long"), ref _frameBeamSecsLongBorderMode, ref _dFrameBeamSecsLongLeft, ref _dFrameBeamSecsLongRight);
+                                            ParseSectionBorder(xBeamSecInfo.Element("border_short"), ref _frameBeamSecsShortBorderMode, ref _dFrameBeamSecsShortLeft, ref _dFrameBeamSecsShortRight);
                                         }
                                     }
                                 }
@@ -3344,6 +3576,8 @@ namespace LumosityXMLInterface
                             xTmp = xRoot.Element("saveConfig");
                             if (xTmp != null)
                             {
+                                // 응답마다 새로 판단한다. (필드로 두면 한 번 실패한 뒤 계속 타임아웃이 났음)
+                                bool isSaveConfErr = false;
                                 XAttribute xTmpSaveConfig = xTmp.Attribute("fileName");
                                 if (xTmpSaveConfig != null)
                                 {
@@ -3369,6 +3603,7 @@ namespace LumosityXMLInterface
                             xTmp = xRoot.Element("loadConfig");
                             if (xTmp != null)
                             {
+                                bool isLoadConfErr = false;
                                 XAttribute xTmpLoadConfig = xTmp.Attribute("fileName");
                                 if (xTmpLoadConfig != null)
                                 {
@@ -3392,203 +3627,215 @@ namespace LumosityXMLInterface
 
                             #region evaluation
                             xTmp = xRoot.Element("evaluation");
-                            if (xTmp != null && !xTmp.IsEmpty)
+                            if (xTmp != null)
                             {
-                                XElement xResult = xTmp.Element("results");
-                                if (xResult != null && !xResult.IsEmpty)
+                                if (!xTmp.IsEmpty)
                                 {
-                                    IEnumerator enXResult = xResult.Elements().GetEnumerator();
-                                    while (enXResult.MoveNext())
+                                    // 결과 push 인지 (명령에 대한 확인 응답이 아니라). 본체의 결과 push 는 item 에 valid 속성이,
+                                    // 프레임 push 는 getFrame 에 succeeded 속성이 있다. 확인 응답(요청 echo)에는 둘 다 없다.
+                                    bool isResultPush = false;
+                                    XElement xResult = xTmp.Element("results");
+                                    if (xResult != null && !xResult.IsEmpty)
                                     {
-                                        XElement xItem = enXResult.Current as XElement;
-                                        if (xItem != null && xItem.HasAttributes)
+                                        IEnumerator enXResult = xResult.Elements().GetEnumerator();
+                                        while (enXResult.MoveNext())
                                         {
-                                            bool isValid = false;
-                                            XAttribute xAttr = xItem.Attribute("valid");
-                                            if (xAttr != null)
+                                            XElement xItem = enXResult.Current as XElement;
+                                            if (xItem != null && xItem.HasAttributes)
                                             {
-                                                isValid = Convert.ToBoolean(xAttr.Value);
-                                            }
-
-                                            if (isValid)
-                                            {
-                                                string name = string.Empty;
-                                                xAttr = xItem.Attribute("name");
+                                                bool isValid = false;
+                                                XAttribute xAttr = xItem.Attribute("valid");
                                                 if (xAttr != null)
                                                 {
-                                                    name = xAttr.Value.ToString();
+                                                    isResultPush = true;
+                                                    isValid = Convert.ToBoolean(xAttr.Value);
                                                 }
 
-                                                string unit = string.Empty;
-                                                xAttr = xItem.Attribute("unit");
-                                                if (xAttr != null)
+                                                if (isValid)
                                                 {
-                                                    unit = xAttr.Value.ToString();
-                                                }
-
-                                                string value = string.Empty;
-                                                xAttr = xItem.Attribute("value");
-                                                if (xAttr != null)
-                                                {
-                                                    value = xAttr.Value.ToString();
-                                                }
-
-                                                if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(value))
-                                                {
-                                                    if (_dicUseEval.ContainsKey(name))
+                                                    string name = string.Empty;
+                                                    xAttr = xItem.Attribute("name");
+                                                    if (xAttr != null)
                                                     {
-                                                        EvaluationDataSet dataSet = _dicUseEval[name];
-                                                        dataSet.val = value;
-                                                        dataSet.unit = unit;
-                                                        _dicUseEval[name] = dataSet;
+                                                        name = xAttr.Value.ToString();
+                                                    }
+
+                                                    string unit = string.Empty;
+                                                    xAttr = xItem.Attribute("unit");
+                                                    if (xAttr != null)
+                                                    {
+                                                        unit = xAttr.Value.ToString();
+                                                    }
+
+                                                    string value = string.Empty;
+                                                    xAttr = xItem.Attribute("value");
+                                                    if (xAttr != null)
+                                                    {
+                                                        value = xAttr.Value.ToString();
+                                                    }
+
+                                                    if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(value))
+                                                    {
+                                                        lock (_evalLock)
+                                                        {
+                                                            if (_dicUseEval.ContainsKey(name))
+                                                            {
+                                                                EvaluationDataSet dataSet = _dicUseEval[name];
+                                                                dataSet.val = value;
+                                                                dataSet.unit = unit;
+                                                                _dicUseEval[name] = dataSet;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                                          
+                                                              
 
-                                XElement xGetFrame = xTmp.Element("getFrame");
-                                if (xGetFrame != null)
-                                {
-                                    bool bIsSucceeded = false;
-
-                                    if (xGetFrame.HasAttributes)
+                                    XElement xGetFrame = xTmp.Element("getFrame");
+                                    if (xGetFrame != null)
                                     {
-                                        XAttribute xAttrFrameTmp = xGetFrame.Attribute("succeeded");
-                                        if (xAttrFrameTmp != null)
+                                        bool bIsSucceeded = false;
+
+                                        if (xGetFrame.HasAttributes)
                                         {
-                                            _bIsFrameImgSucceeded = false;
-                                            bool.TryParse(xAttrFrameTmp.Value, out bIsSucceeded);
+                                            XAttribute xAttrFrameTmp = xGetFrame.Attribute("succeeded");
+                                            if (xAttrFrameTmp != null)
+                                            {
+                                                isResultPush = true;
+                                                _bIsFrameImgSucceeded = false;
+                                                bool.TryParse(xAttrFrameTmp.Value, out bIsSucceeded);
+                                            }
+
+                                            if (bIsSucceeded)
+                                            {
+                                                xAttrFrameTmp = xGetFrame.Attribute("width");
+                                                if (xAttrFrameTmp != null)
+                                                {
+                                                    int width = -1;
+                                                    if (int.TryParse(xAttrFrameTmp.Value, out width))
+                                                    {
+                                                        _nFrameImgWidth = width;
+                                                    }
+                                                }
+
+                                                xAttrFrameTmp = xGetFrame.Attribute("height");
+                                                if (xAttrFrameTmp != null)
+                                                {
+                                                    int height = -1;
+                                                    if (int.TryParse(xAttrFrameTmp.Value, out height))
+                                                    {
+                                                        _nFrameImgHeight = height;
+                                                    }
+                                                }
+
+                                                xAttrFrameTmp = xGetFrame.Attribute("bitdepth");
+                                                if (xAttrFrameTmp != null)
+                                                {
+                                                    int bitDepth = -1;
+                                                    if (int.TryParse(xAttrFrameTmp.Value, out bitDepth))
+                                                    {
+                                                        _nBitDepth = bitDepth;
+                                                    }
+                                                }
+
+                                                xAttrFrameTmp = xGetFrame.Attribute("isColor");
+                                                if (xAttrFrameTmp != null)
+                                                {
+                                                    bool isColor = false;
+                                                    if (bool.TryParse(xAttrFrameTmp.Value, out isColor))
+                                                    {
+                                                        _bIsColor = isColor;
+                                                    }
+                                                }
+                                            }
+
+                                            xAttrFrameTmp = xGetFrame.Attribute("active");
+                                            if (xAttrFrameTmp != null)
+                                            {
+                                                bool active = false;
+                                                if (bool.TryParse(xAttrFrameTmp.Value, out active))
+                                                {
+                                                    _bGetFrameActive = active;
+                                                }
+                                            }
+
+                                            xAttrFrameTmp = xGetFrame.Attribute("scale");
+                                            if (xAttrFrameTmp != null)
+                                            {
+                                                int scale = 20;
+                                                if (int.TryParse(xAttrFrameTmp.Value, out scale))
+                                                {
+                                                    _nGetGrameScale = scale;
+                                                }
+                                            }
+
+                                            xAttrFrameTmp = xGetFrame.Attribute("format");
+                                            if (xAttrFrameTmp != null)
+                                            {
+                                                string strFrameImgFormat = xAttrFrameTmp.Value;
+                                                switch (strFrameImgFormat)
+                                                {
+                                                    case "BMP":
+                                                        _getFrameFormat = GetFrameFormat.BMP; break;
+
+                                                    case "JPG":
+                                                        _getFrameFormat = GetFrameFormat.JPG; break;
+
+                                                    case "PNG":
+                                                        _getFrameFormat = GetFrameFormat.PNG; break;
+
+                                                    case "TIF":
+                                                    case "TIFF":
+                                                        _getFrameFormat = GetFrameFormat.TIF; break;
+                                                }
+                                            }
                                         }
 
                                         if (bIsSucceeded)
                                         {
-                                            xAttrFrameTmp = xGetFrame.Attribute("width");
-                                            if (xAttrFrameTmp != null)
-                                            {
-                                                int width = -1;
-                                                if (int.TryParse(xAttrFrameTmp.Value, out width))
-                                                {
-                                                    _nFrameImgWidth = width;
-                                                }
-                                            }
+                                            // 이전 Bitmap / TIF 버퍼는 사용자 코드가 아직 쓰고 있을 수 있으므로
+                                            // 여기서 Dispose 하거나 지우지 않고 새 객체로 교체만 한다.
+                                            string cdataVal = xGetFrame.Value;
+                                            byte[] byteBuffer = Convert.FromBase64String(cdataVal);
 
-                                            xAttrFrameTmp = xGetFrame.Attribute("height");
-                                            if (xAttrFrameTmp != null)
+                                            if (_getFrameFormat == GetFrameFormat.TIF)
                                             {
-                                                int height = -1;
-                                                if (int.TryParse(xAttrFrameTmp.Value, out height))
-                                                {
-                                                    _nFrameImgHeight = height;
-                                                }
+                                                _byteTifBuff = byteBuffer;
+                                                _bitmapFrameImg = null;
                                             }
-
-                                            xAttrFrameTmp = xGetFrame.Attribute("bitdepth");
-                                            if (xAttrFrameTmp != null)
+                                            else
                                             {
-                                                int bitDepth = -1;
-                                                if (int.TryParse(xAttrFrameTmp.Value, out bitDepth))
+                                                Bitmap newBitmap = null;
+                                                ImageConverter ic = new ImageConverter();
+                                                using (Image img = ic.ConvertFrom(byteBuffer) as Image)
                                                 {
-                                                    _nBitDepth = bitDepth;
+                                                    if (img != null)
+                                                    {
+                                                        newBitmap = new Bitmap(img);
+                                                    }
                                                 }
-                                            }
 
-                                            xAttrFrameTmp = xGetFrame.Attribute("isColor");
-                                            if (xAttrFrameTmp != null)
-                                            {
-                                                bool isColor = false;
-                                                if (bool.TryParse(xAttrFrameTmp.Value, out isColor))
-                                                {
-                                                    _bIsColor = isColor;
-                                                }
+                                                _bitmapFrameImg = newBitmap;
+                                                _byteTifBuff = null;
                                             }
                                         }
 
-                                        xAttrFrameTmp = xGetFrame.Attribute("active");
-                                        if (xAttrFrameTmp != null)
-                                        {
-                                            bool active = false;
-                                            if (bool.TryParse(xAttrFrameTmp.Value, out active))
-                                            {
-                                                _bGetFrameActive = active;
-                                            }
-                                        }
+                                        CmdCheckSet("evaluation getFrame");
 
-                                        xAttrFrameTmp = xGetFrame.Attribute("scale");
-                                        if (xAttrFrameTmp != null)
-                                        {
-                                            int scale = 20;
-                                            if (int.TryParse(xAttrFrameTmp.Value, out scale))
-                                            {
-                                                _nGetGrameScale = scale;
-                                            }
-                                        }
-
-                                        xAttrFrameTmp = xGetFrame.Attribute("format");
-                                        if (xAttrFrameTmp != null)
-                                        {
-                                            string strFrameImgFormat = xAttrFrameTmp.Value;
-                                            switch (strFrameImgFormat)
-                                            {
-                                                case "BMP":
-                                                    _getFrameFormat = GetFrameFormat.BMP; break;
-
-                                                case "JPG":
-                                                    _getFrameFormat = GetFrameFormat.JPG; break;
-
-                                                case "PNG":
-                                                    _getFrameFormat = GetFrameFormat.PNG; break;
-
-                                                case "TIF":
-                                                case "TIFF":
-                                                    _getFrameFormat = GetFrameFormat.TIF; break;
-                                            }
-                                        }
+                                        _bIsFrameImgSucceeded = bIsSucceeded;
                                     }
 
-                                    if (bIsSucceeded)
+                                    if (isResultPush)
                                     {
-                                        if (_bitmapFrameImg != null)
-                                        {
-                                            _bitmapFrameImg.Dispose();
-                                        }
-                                        _bitmapFrameImg = null;
-
-                                        if (_byteTifBuff != null)
-                                        {
-                                            Array.Clear(_byteTifBuff, 0, _byteTifBuff.Length);
-                                        }
-                                        _byteTifBuff = null;
-
-                                        string cdataVal = xGetFrame.Value;
-                                        byte[] byteBuffer = Convert.FromBase64String(cdataVal);
-
-                                        if (_getFrameFormat == GetFrameFormat.TIF)
-                                        {
-                                            _byteTifBuff = byteBuffer;
-                                        }
-                                        else
-                                        {
-                                            ImageConverter ic = new ImageConverter();
-                                            Image img = ic.ConvertFrom(byteBuffer) as Image;
-                                            if (img != null)
-                                            {
-                                                _bitmapFrameImg = new Bitmap(img);
-                                            }
-                                        }
+                                        ReceivedItemsEvent();
                                     }
-
-                                    CmdCheckSet("evaluation getFrame");
-
-                                    _bIsFrameImgSucceeded = bIsSucceeded;
                                 }
 
-                                ReceivedItemsEvent();
+                                // evaluation 응답일 때만 대기 중인 evaluation 명령을 완료 처리한다.
+                                CmdCheckSet("evaluation");
                             }
-
-                            CmdCheckSet("evaluation");
 
                             #endregion
 
@@ -3600,7 +3847,10 @@ namespace LumosityXMLInterface
                                 if (xSaveScr != null && xSaveScr.HasAttributes)
                                 {
                                     XAttribute xAttrPath = xSaveScr.Attribute("path");
-                                    _strRemotePath = xAttrPath.Value;
+                                    if (xAttrPath != null)
+                                    {
+                                        _strRemotePath = xAttrPath.Value;
+                                    }
                                 }
 
                                 XElement xExitApp = xTmp.Element("exitApp");
@@ -3672,19 +3922,10 @@ namespace LumosityXMLInterface
                                             string modeVal = xAttrMode.Value;
                                             if (!string.IsNullOrEmpty(modeVal))
                                             {
-                                                switch (modeVal)
+                                                GrabMode grabMode;
+                                                if (TryParseGrabMode(modeVal, out grabMode))
                                                 {
-                                                    case "grab":
-                                                        _nGrabMode = GrabMode.Continuous;
-                                                        break;
-
-                                                    case "snapshot":
-                                                        _nGrabMode = GrabMode.SnapShot;
-                                                        break;
-
-                                                    case "externalGrab":
-                                                        _nGrabMode = GrabMode.ExternalTriggered;
-                                                        break;
+                                                    _nGrabMode = grabMode;
                                                 }
 
                                                 CmdCheckSet("setting general grabmode");
@@ -3745,7 +3986,7 @@ namespace LumosityXMLInterface
                                         if (xAttrEnable != null)
                                         {
                                             bool numberRestrictionEnable = false;
-                                            if (bool.TryParse(xAttrValue.Value, out numberRestrictionEnable))
+                                            if (bool.TryParse(xAttrEnable.Value, out numberRestrictionEnable))
                                             {
                                                 _bNumberRestrictionEnable = numberRestrictionEnable;
                                             }
@@ -3885,7 +4126,7 @@ namespace LumosityXMLInterface
                                         {
                                             try
                                             {
-                                                _dCamGain = Convert.ToDouble(xAttrGain.Value);
+                                                _dCamGain = ParseDouble(xAttrGain.Value);
                                                 CmdCheckSet("settings camera gain");
                                             }
                                             catch (Exception)
@@ -3901,7 +4142,7 @@ namespace LumosityXMLInterface
                                         {
                                             try
                                             {
-                                                _dCamExposureTime = Convert.ToDouble(xAttrExpo.Value);
+                                                _dCamExposureTime = ParseDouble(xAttrExpo.Value);
                                                 CmdCheckSet("settings camera exposure");
                                             }
                                             catch (Exception)
@@ -3917,7 +4158,7 @@ namespace LumosityXMLInterface
                                         {
                                             try
                                             {
-                                                _dCamTriggerDelay = Convert.ToDouble(xAttrTrigg.Value);
+                                                _dCamTriggerDelay = ParseDouble(xAttrTrigg.Value);
                                                 CmdCheckSet("settings camera triggerdelay");
                                             }
                                             catch (Exception)
@@ -4039,7 +4280,7 @@ namespace LumosityXMLInterface
                                             case ModeBackgroundImageCorrection.CONSTANT:
                                                 {
                                                     double constant = double.NaN;
-                                                    if (double.TryParse(xAttrValue.Value, out constant))
+                                                    if (TryParseDouble(xAttrValue.Value, out constant))
                                                     {
                                                         _dBackConstant = constant;
                                                     }
@@ -4313,7 +4554,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameCrossSecsHorRefValue = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameCrossSecsHorRefValue = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4339,7 +4580,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameCrossSecsHorLeft = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameCrossSecsHorLeft = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4352,7 +4593,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameCrossSecsHorRight = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameCrossSecsHorRight = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4387,7 +4628,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameCrossSecsVerRefValue = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameCrossSecsVerRefValue = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4413,7 +4654,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameCrossSecsVerLeft = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameCrossSecsVerLeft = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4426,7 +4667,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameCrossSecsVerRight = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameCrossSecsVerRight = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4523,7 +4764,7 @@ namespace LumosityXMLInterface
                                     {
                                         try
                                         {
-                                            _dFrameBeamSecAngle = Convert.ToDouble(xTmpBeamSection.Value);
+                                            _dFrameBeamSecAngle = ParseDouble(xTmpBeamSection.Value);
                                         }
                                         catch (Exception)
                                         {
@@ -4577,7 +4818,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameBeamSecsLongRefValue = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameBeamSecsLongRefValue = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4603,7 +4844,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameBeamSecsLongLeft = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameBeamSecsLongLeft = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4616,7 +4857,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameBeamSecsLongRight = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameBeamSecsLongRight = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4651,7 +4892,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameBeamSecsShortRefValue = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameBeamSecsShortRefValue = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4677,7 +4918,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameBeamSecsShortLeft = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameBeamSecsShortLeft = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4690,7 +4931,7 @@ namespace LumosityXMLInterface
                                                     {
                                                         try
                                                         {
-                                                            _dFrameBeamSecsShortRight = Convert.ToDouble(xTmpBorder.Value);
+                                                            _dFrameBeamSecsShortRight = ParseDouble(xTmpBorder.Value);
                                                         }
                                                         catch (Exception)
                                                         {
@@ -4774,6 +5015,20 @@ namespace LumosityXMLInterface
                         //LogFile.LogExceptionErr(E.ToString());
                         Console.WriteLine(E.ToString());
                     }
+                    finally
+                    {
+                        _bSuppressCheckSet = false;
+
+                        if (failsPending)
+                        {
+                            FailPendingCommand(errorMessage, pendingCmd);
+                        }
+                        else if (errorMessage != null)
+                        {
+                            // 대기 명령과 계열이 다른 에러(늦게 온 응답 등)는 ErrorDetail 만 갱신한다.
+                            _strError = errorMessage;
+                        }
+                    }
                 }
             }
         }
@@ -4793,9 +5048,7 @@ namespace LumosityXMLInterface
                     xloadConf.Add(xPath);
                     xSendRoot.Add(xloadConf);
 
-                    SendData(null, xSendRoot.ToString(), "loadConfig");
-
-                    return CmdWait();
+                    return SendAndWait(xSendRoot.ToString(), "loadConfig");
                 }
 
                 return false;
@@ -4816,9 +5069,7 @@ namespace LumosityXMLInterface
                 xSaveConf.Add(xPath);
                 xSendRoot.Add(xSaveConf);
 
-                SendData(null, xSendRoot.ToString(), "saveConfig");
-
-                return CmdWait();
+                return SendAndWait(xSendRoot.ToString(), "saveConfig");
             }
 
             return false;
@@ -4826,7 +5077,16 @@ namespace LumosityXMLInterface
 
         private void OnDisconnected(Socket handler)
         {
-            SocketDisconnected();
+            XMLInterface prev = t_receivingInstance;
+            t_receivingInstance = this;
+            try
+            {
+                SocketDisconnected();
+            }
+            finally
+            {
+                t_receivingInstance = prev;
+            }
         }
     }
 }

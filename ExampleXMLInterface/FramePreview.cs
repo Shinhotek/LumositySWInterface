@@ -16,11 +16,20 @@ namespace ExampleXMLInterface
             InitializeComponent();
         }
 
+        /// <summary>
+        /// 미리보기 이미지를 바꾼다. 넘겨받은 Bitmap 은 이 창이 소유하며, 이전 Bitmap 은 해제한다.
+        /// </summary>
         public void SetBitmap(Bitmap bitmap)
         {
             if (bitmap != null)
             {
+                Image previous = pictureBox_frame_view.Image;
                 pictureBox_frame_view.Image = bitmap;
+
+                if (previous != null && !ReferenceEquals(previous, bitmap))
+                {
+                    previous.Dispose();
+                }
             }
         }
 

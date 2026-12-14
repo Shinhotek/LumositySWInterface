@@ -66,18 +66,18 @@ Lumosity XML protocol 을 보다 쉽고 직관적으로 사용할 수 있도록 
    - Get info (Refresh) Click -> 현재 정보에 대한 업데이트
    - 카메라 해상도, ROI, 노출 시간 등을 설정합니다.</br></br>
      ![image](https://github.com/user-attachments/assets/dfd8c0e4-4765-47d5-8058-6b96b36b2a28)
-4. **데이터 평가 :**
-   - Evaluation Avalilable items 에서 평가 결과를 확인할 항목 Check
+3. **데이터 평가 :**
+   - Evaluation Available items 에서 평가 결과를 확인할 항목 Check
    - 평가 항목을 선택하고 데이터를 실시간으로 확인합니다.</br></br>
      ![image](https://github.com/user-attachments/assets/a9ab48fa-ff6c-4f34-87de-55ac47a3485f)
-5. **이미지 처리 :**
+4. **이미지 처리 :**
    - Evaluation Option 의 Continuous Check -> Frame 마다 업데이트
    - 블러 모드, 배경 제거 등을 설정하여 이미지를 처리합니다.</br></br>
      ![image](https://github.com/user-attachments/assets/4ad920d1-74fc-480f-ad3c-b6002b68ba3f)
-6. **파일 관리 :**
+5. **파일 관리 :**
    - TIFF 이미지를 로드하거나 저장합니다.
    - 설정 파일을 저장하거나 불러옵니다.
-7. **카메라 제어 :**:
+6. **카메라 제어 :**
    - Start / Stop 으로 카메라 구동하여 측정 시작 / 정지</br></br>
      ![image](https://github.com/user-attachments/assets/37756c9a-08be-472e-82b6-5827e70a3a72)
 

@@ -52,14 +52,17 @@ namespace ExampleXMLInterface
                     while (enumerator.MoveNext())
                     {
 
-                        #region Evaluation item data 취득                        
+                        #region Evaluation item data 취득
                         ListViewItem item = enumerator.Current as ListViewItem;
-                        if (item != null)
+                        if (item != null && item.SubItems.Count > 1)
                         {
                             // -------------------- Evaluation 항목 별 data 취득 --------------------
-                            EvaluationDataSet evds = dicEvals[item.Text];
-                            string disp = evds.val + " " + evds.unit;
-                            item.SubItems[1].Text = disp;
+                            EvaluationDataSet evds;
+                            if (dicEvals.TryGetValue(item.Text, out evds))
+                            {
+                                string disp = evds.val + " " + evds.unit;
+                                item.SubItems[1].Text = disp;
+                            }
                             // ----------------------------------------------------------------------
                         }
 
@@ -77,30 +80,43 @@ namespace ExampleXMLInterface
                 {
                     if (_xmlInterface.EvaluationGetFrameTifRawData != null && !_xmlInterface.EvaluationGetFrameIsColor)
                     {
-                        // 16bit Raw data(byte) 처리 
+                        // 16bit Raw data(byte) 처리
                         int height = _xmlInterface.EvaluationGetFrameBitmapHeight;
                         int width = _xmlInterface.EvaluationGetFrameBitmapWidth;
                         byte[] rawData = _xmlInterface.EvaluationGetFrameTifRawData;
+                        bool is16Bit = _xmlInterface.EvaluationGetFrameBitDepth == 16;
 
-                        if (_xmlInterface.EvaluationGetFrameBitDepth == 16)
+                        // 크기 정보와 실제 데이터 길이가 맞지 않으면 Marshal.Copy 가 메모리를 넘어 쓰므로 건너뛴다.
+                        long expectedLength = (long)width * height * (is16Bit ? 2 : 1);
+                        if (width <= 0 || height <= 0 || rawData.Length < expectedLength)
+                        {
+                            return;
+                        }
+
+                        if (is16Bit)
                         {
                             // 16bit Raw data --> OpenCVSharp 8bit (For Display UI)
-                            Mat decodedMat = new Mat(height, width, MatType.CV_16UC1);
-                            Marshal.Copy(rawData, 0, decodedMat.Data, rawData.Length);
-                            decodedMat.ConvertTo(decodedMat, MatType.CV_8UC1, 65535 / (Math.Pow(2, _xmlInterface.CamDepth) - 1) / 257); // 16비트 → 8비트로 축소
-                            _preview.SetBitmap(decodedMat.ToBitmap());
+                            using (Mat decodedMat = new Mat(height, width, MatType.CV_16UC1))
+                            using (Mat displayMat = new Mat())
+                            {
+                                Marshal.Copy(rawData, 0, decodedMat.Data, (int)expectedLength);
+                                decodedMat.ConvertTo(displayMat, MatType.CV_8UC1, 65535 / (Math.Pow(2, _xmlInterface.CamDepth) - 1) / 257); // 16비트 → 8비트로 축소
+                                _preview.SetBitmap(displayMat.ToBitmap());
+                            }
                         }
                         else
                         {
                             // 8bit Raw data --> OpenCVSharp 8bit (For Display UI)
-                            Mat decodedMat = new Mat(height, width, MatType.CV_8UC1);
-                            Marshal.Copy(rawData, 0, decodedMat.Data, rawData.Length);
-                            _preview.SetBitmap(decodedMat.ToBitmap());
+                            using (Mat decodedMat = new Mat(height, width, MatType.CV_8UC1))
+                            {
+                                Marshal.Copy(rawData, 0, decodedMat.Data, (int)expectedLength);
+                                _preview.SetBitmap(decodedMat.ToBitmap());
+                            }
                         }
-                            
 
 
-                        if (_xmlInterface.EvaluationGetFrameBitDepth == 16)
+
+                        if (is16Bit)
                         {
                             // 16bit Raw data(byte) 처리 Pixel data 가져오기
                             ushort[,] pixelArray = new ushort[height, width];
@@ -132,7 +148,12 @@ namespace ExampleXMLInterface
                 }
                 else
                 {
-                    _preview.SetBitmap(_xmlInterface.EvaluationGetFrameBitmap);
+                    // 라이브러리가 가진 Bitmap 은 다음 프레임에서 교체되므로, 미리보기에는 복사본을 넘긴다.
+                    Bitmap frame = _xmlInterface.EvaluationGetFrameBitmap;
+                    if (frame != null)
+                    {
+                        _preview.SetBitmap(new Bitmap(frame));
+                    }
                 }
             }
         }
@@ -155,10 +176,66 @@ namespace ExampleXMLInterface
             if (this.InvokeRequired)
             {
                 this.Invoke(new EventHandler(OnErrorOccurred), new object[] { sender, e });
+                return;
             }
 
             MessageBox.Show(_xmlInterface.ErrorDetail);
         }
+
+        #region NumericUpDown 값 설정 helper
+        static decimal ToDecimalSafe(double value)
+        {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+            {
+                return 0;
+            }
+
+            if (value > (double)decimal.MaxValue)
+            {
+                return decimal.MaxValue;
+            }
+
+            if (value < (double)decimal.MinValue)
+            {
+                return decimal.MinValue;
+            }
+
+            return Convert.ToDecimal(value);
+        }
+
+        /// <summary>
+        /// Minimum / Maximum 을 먼저 정하고, 값은 그 범위 안으로 맞춰서 넣는다.
+        /// </summary>
+        static void SetNumericRange(NumericUpDown nud, decimal min, decimal max, decimal value)
+        {
+            if (max < min)
+            {
+                max = min;
+            }
+
+            // Minimum 을 현재 Maximum 보다 크게 주면 Maximum 이 같이 올라가므로 순서대로 넣어도 안전하다.
+            nud.Minimum = min;
+            nud.Maximum = max;
+            SetNumericValue(nud, value);
+        }
+
+        /// <summary>
+        /// 현재 Minimum / Maximum 범위 안으로 맞춰서 값을 넣는다. (범위 밖 값으로 예외가 나지 않게)
+        /// </summary>
+        static void SetNumericValue(NumericUpDown nud, decimal value)
+        {
+            if (value < nud.Minimum)
+            {
+                value = nud.Minimum;
+            }
+            else if (value > nud.Maximum)
+            {
+                value = nud.Maximum;
+            }
+
+            nud.Value = value;
+        }
+        #endregion
 
         private void RunLumosityProgram(string relativePath)
         {
@@ -254,8 +331,23 @@ namespace ExampleXMLInterface
         {
             _isGetInfo = true;
 
+            try
+            {
+                UpdateControlsFromInfo();
+            }
+            finally
+            {
+                _isGetInfo = false;
+            }
+        }
+
+        /// <summary>
+        /// info 를 받아 컨트롤을 채운다. (_isGetInfo 가 true 인 동안 각 핸들러는 명령을 다시 보내지 않는다)
+        /// </summary>
+        private void UpdateControlsFromInfo()
+        {
             // -------------------- Infomation --------------------
-            if (_xmlInterface.CmdGetInfomation())
+            if (_xmlInterface.CmdGetInformation())
             // ----------------------------------------------------
             {
                 textBox_version.Text = _xmlInterface.Version;
@@ -296,17 +388,12 @@ namespace ExampleXMLInterface
                 }
 
                 checkBox_avg_float.Checked = _xmlInterface.FloatingAverageEnable;
-                numericUpDown_avg_float.Maximum = _xmlInterface.FloatingAverageValueMax;
-                numericUpDown_avg_float.Value = _xmlInterface.FloatingAverageValue;
+                SetNumericRange(numericUpDown_avg_float, numericUpDown_avg_float.Minimum, _xmlInterface.FloatingAverageValueMax, _xmlInterface.FloatingAverageValue);
 
                 checkBox_num_restriction.Checked = _xmlInterface.NumberRestrictionEnable;
-                numericUpDown_num_restriction.Maximum = _xmlInterface.NumberRestrictionValueMax;
-                numericUpDown_num_restriction.Value = _xmlInterface.NumberRestrictionValue;
+                SetNumericRange(numericUpDown_num_restriction, numericUpDown_num_restriction.Minimum, _xmlInterface.NumberRestrictionValueMax, _xmlInterface.NumberRestrictionValue);
 
-                comboBox_blur_type.SelectedIndex = (int)_xmlInterface.BlurModeType;
-                checkBox_blur.Checked = _xmlInterface.BlurEnable;
-                numericUpDown_blur_ker.Value = _xmlInterface.BlurKernelValue;
-                numericUpDown_blur_ker.Maximum = _xmlInterface.BlurKernelValueMax;
+                UpdateBlurControls();
 
                 textBox_cam_id.Text = _xmlInterface.CamID;
                 textBox_cam_pix_x.Text = _xmlInterface.CamPixelSizeWidth.ToString();
@@ -320,31 +407,34 @@ namespace ExampleXMLInterface
                     numericUpDown_cam_roi_h.Maximum = _xmlInterface.CamHeightMax;
                 }
 
-                try
+                SetNumericValue(numericUpDown_cam_roi_x, _xmlInterface.CamOffsetX);
+                SetNumericValue(numericUpDown_cam_roi_y, _xmlInterface.CamOffsetY);
+                SetNumericValue(numericUpDown_cam_roi_w, _xmlInterface.CamWidth);
+                SetNumericValue(numericUpDown_cam_roi_h, _xmlInterface.CamHeight);
+                if (_xmlInterface.CamWidthStep > 0)
                 {
-                    numericUpDown_cam_roi_x.Value = _xmlInterface.CamOffsetX;
-                    numericUpDown_cam_roi_y.Value = _xmlInterface.CamOffsetY;
-                    numericUpDown_cam_roi_w.Value = _xmlInterface.CamWidth;
-                    numericUpDown_cam_roi_h.Value = _xmlInterface.CamHeight;
                     numericUpDown_cam_roi_w.Increment = _xmlInterface.CamWidthStep;
+                }
+                if (_xmlInterface.CamHeightStep > 0)
+                {
                     numericUpDown_cam_roi_h.Increment = _xmlInterface.CamHeightStep;
                 }
-                catch (Exception E)
-                {
-                    MessageBox.Show(E.ToString());
-                }
 
-                numericUpDown_gain.Maximum = Convert.ToDecimal(_xmlInterface.CamGainMax);
-                numericUpDown_gain.Minimum = Convert.ToDecimal(_xmlInterface.CamGainMin);
-                numericUpDown_gain.Value = Convert.ToDecimal(_xmlInterface.CamGain);
+                // 카메라가 지원하지 않으면 min/max/value 가 -1 로 온다. 범위를 먼저 정하고 값은 범위 안으로 넣는다.
+                SetNumericRange(numericUpDown_gain,
+                                ToDecimalSafe(_xmlInterface.CamGainMin),
+                                ToDecimalSafe(_xmlInterface.CamGainMax),
+                                ToDecimalSafe(_xmlInterface.CamGain));
 
-                numericUpDown_exposure_time.Maximum = Convert.ToDecimal(_xmlInterface.CamExposureTimeMax);
-                numericUpDown_exposure_time.Minimum = Convert.ToDecimal(_xmlInterface.CamExposureTimeMin);
-                numericUpDown_exposure_time.Value = Convert.ToDecimal(_xmlInterface.CamExposureTime);
+                SetNumericRange(numericUpDown_exposure_time,
+                                ToDecimalSafe(_xmlInterface.CamExposureTimeMin),
+                                ToDecimalSafe(_xmlInterface.CamExposureTimeMax),
+                                ToDecimalSafe(_xmlInterface.CamExposureTime));
 
-                numericUpDown_trigger_delay.Maximum = Convert.ToDecimal(_xmlInterface.CamTriggerDelayMax);
-                numericUpDown_trigger_delay.Minimum = Convert.ToDecimal(_xmlInterface.CamTriggerDelayMin);
-                numericUpDown_trigger_delay.Value = Convert.ToDecimal(_xmlInterface.CamTriggerDelay);
+                SetNumericRange(numericUpDown_trigger_delay,
+                                ToDecimalSafe(_xmlInterface.CamTriggerDelayMin),
+                                ToDecimalSafe(_xmlInterface.CamTriggerDelayMax),
+                                ToDecimalSafe(_xmlInterface.CamTriggerDelay));
 
                 switch (_xmlInterface.CamAutoControl)
                 {
@@ -358,10 +448,10 @@ namespace ExampleXMLInterface
                 }
 
                 checkBox_active_roi.Checked = _xmlInterface.FrameROIActive;
-                numericUpDown_roi_left.Value = _xmlInterface.FrameROILeft;
-                numericUpDown_roi_top.Value = _xmlInterface.FrameROITop;
-                numericUpDown_roi_width.Value = _xmlInterface.FrameROIWidth;
-                numericUpDown_roi_height.Value = _xmlInterface.FrameROIHeight;
+                SetNumericValue(numericUpDown_roi_left, _xmlInterface.FrameROILeft);
+                SetNumericValue(numericUpDown_roi_top, _xmlInterface.FrameROITop);
+                SetNumericValue(numericUpDown_roi_width, _xmlInterface.FrameROIWidth);
+                SetNumericValue(numericUpDown_roi_height, _xmlInterface.FrameROIHeight);
 
                 switch (_xmlInterface.FrameRoiMode)
                 {
@@ -395,31 +485,49 @@ namespace ExampleXMLInterface
                 }
 
                 checkBox_secs_cross.Checked = _xmlInterface.FrameCrossSectionActive;
-                numericUpDown_sect_cross_row.Value = _xmlInterface.FrameCrossSectionRow;
-                numericUpDown_sect_cross_col.Value = _xmlInterface.FrameCrossSectionCol;
+                SetNumericValue(numericUpDown_sect_cross_row, _xmlInterface.FrameCrossSectionRow);
+                SetNumericValue(numericUpDown_sect_cross_col, _xmlInterface.FrameCrossSectionCol);
                 radioButton_sect_cross_manual.Checked = !_xmlInterface.FrameCrossSectionAuto;
                 radioButton_sect_cross_centroid.Checked = _xmlInterface.FrameCrossSectionAuto;
 
                 checkBox_secs_beam.Checked = _xmlInterface.FrameBeamSectionActive;
-                numericUpDown_secs_beam_row.Value = _xmlInterface.FrameBeamSectionRow;
-                numericUpDown_secs_beam_col.Value = _xmlInterface.FrameBeamSectionCol;
-                numericUpDown_secs_beam_angle.Value = Convert.ToDecimal(_xmlInterface.FrameBeamSectionAngle);
+                SetNumericValue(numericUpDown_secs_beam_row, _xmlInterface.FrameBeamSectionRow);
+                SetNumericValue(numericUpDown_secs_beam_col, _xmlInterface.FrameBeamSectionCol);
+                SetNumericValue(numericUpDown_secs_beam_angle, ToDecimalSafe(_xmlInterface.FrameBeamSectionAngle));
                 radioButton_secs_beam_manual.Checked = !_xmlInterface.FrameBeamSectionAuto;
                 radioButton_secs_beam_centroid.Checked = _xmlInterface.FrameBeamSectionAuto;
 
-                comboBox_background.SelectedIndex = Convert.ToInt32(_xmlInterface.BackgourndMode);
+                comboBox_background.SelectedIndex = Convert.ToInt32(_xmlInterface.BackgroundMode);
                 checkBox_back_image.Checked = _xmlInterface.BackgroundImageEnable;
-                numericUpDown_back_image_frames.Value = _xmlInterface.BackgroundAcquireFrames;
+                SetNumericValue(numericUpDown_back_image_frames, _xmlInterface.BackgroundAcquireFrames);
 
                 checkBox_back_corner.Checked = _xmlInterface.BackgroundCornerEnable;
-                numericUpDown_back_corner_span.Value = _xmlInterface.BackgroundCornerSpan;
+                SetNumericValue(numericUpDown_back_corner_span, _xmlInterface.BackgroundCornerSpan);
                 checkBox_back_corner_overlay.Checked = _xmlInterface.BackgroundCornerOverlay;
 
-                checkBox_back_constant.Checked = _xmlInterface.BackgroundContantEnable;
-                numericUpDown_back_constant_val.Value = Convert.ToDecimal(_xmlInterface.BackgroundConstantValue);
+                checkBox_back_constant.Checked = _xmlInterface.BackgroundConstantEnable;
+                SetNumericValue(numericUpDown_back_constant_val, ToDecimalSafe(_xmlInterface.BackgroundConstantValue));
             }
+        }
 
-            _isGetInfo = false;
+        /// <summary>
+        /// Blur 관련 컨트롤을 라이브러리의 현재 값으로 맞춘다. (값을 바꿔도 명령을 다시 보내지 않게 _bIsUIUpdate 로 막음)
+        /// </summary>
+        private void UpdateBlurControls()
+        {
+            bool prevUIUpdate = _bIsUIUpdate;
+            _bIsUIUpdate = true;
+            try
+            {
+                checkBox_blur.Checked = _xmlInterface.BlurEnable;
+                comboBox_blur_type.SelectedIndex = (int)_xmlInterface.BlurModeType;
+                // Maximum 을 먼저 정한 뒤 값을 넣는다.
+                SetNumericRange(numericUpDown_blur_ker, numericUpDown_blur_ker.Minimum, _xmlInterface.BlurKernelValueMax, _xmlInterface.BlurKernelValue);
+            }
+            finally
+            {
+                _bIsUIUpdate = prevUIUpdate;
+            }
         }
 
         private void timer_connect_status_Tick(object sender, EventArgs e)
@@ -478,9 +586,25 @@ namespace ExampleXMLInterface
             _xmlInterface.Disconnected += OnDisconnected;
             _xmlInterface.ErrorOccurred += OnErrorOccurred;
 
+            // Designer 를 건드리지 않도록 종료 이벤트는 코드에서 연결한다.
+            this.FormClosing += Form1_FormClosing;
+
             comboBox_secs_border_mode.SelectedIndex = 0;
 
             tabControl_background.ItemSize = new System.Drawing.Size(0, 1);
+        }
+
+        private void Form1_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            // 폼을 닫을 때 Lumosity 와의 연결을 정리한다. (닫히는 중인 폼에 이벤트가 오지 않게 먼저 구독 해제)
+            _xmlInterface.FrameEvaluations -= OnFrameEvaluations;
+            _xmlInterface.Disconnected -= OnDisconnected;
+            _xmlInterface.ErrorOccurred -= OnErrorOccurred;
+
+            if (_xmlInterface.IsConnected)
+            {
+                _xmlInterface.Disconnect();
+            }
         }
 
         private void backgroundWorker_connect_DoWork(object sender, DoWorkEventArgs e)
@@ -877,6 +1001,7 @@ namespace ExampleXMLInterface
 
         private void comboBox_auto_control_SelectedIndexChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             int selIndex = comboBox_auto_control.SelectedIndex;
             if (selIndex != -1)
             {
@@ -893,21 +1018,25 @@ namespace ExampleXMLInterface
 
         private void checkBox_avg_float_CheckedChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.FloatingAverageEnable = checkBox_avg_float.Checked;
         }
 
         private void numericUpDown_avg_float_ValueChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.FloatingAverageValue = Convert.ToInt32(numericUpDown_avg_float.Value);
         }
 
         private void checkBox_num_restriction_CheckedChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.NumberRestrictionEnable = checkBox_num_restriction.Checked;
         }
 
         private void numericUpDown_num_restriction_ValueChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.NumberRestrictionValue = Convert.ToInt32(numericUpDown_num_restriction.Value);
         }
 
@@ -916,42 +1045,52 @@ namespace ExampleXMLInterface
             if (comboBox_background.SelectedIndex != -1)
             {
                 tabControl_background.SelectedIndex = comboBox_background.SelectedIndex;
-                _xmlInterface.BackgourndMode = (ModeBackgroundImageCorrection)comboBox_background.SelectedIndex;
+                if (!_isGetInfo)
+                {
+                    _xmlInterface.BackgroundMode = (ModeBackgroundImageCorrection)comboBox_background.SelectedIndex;
+                }
             }
         }
 
         private void checkBox_back_image_CheckedChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.BackgroundImageEnable = checkBox_back_image.Checked;
         }
 
         private void numericUpDown_back_image_frames_ValueChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.BackgroundAcquireFrames = Convert.ToInt32(numericUpDown_back_image_frames.Value);
         }
 
         private void checkBox_back_corner_CheckedChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.BackgroundCornerEnable = checkBox_back_corner.Checked;
         }
 
         private void numericUpDown_back_corner_span_ValueChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.BackgroundCornerSpan = Convert.ToInt32(numericUpDown_back_corner_span.Value);
         }
 
         private void checkBox_back_corner_overlay_CheckedChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.BackgroundCornerOverlay = checkBox_back_corner_overlay.Checked;
         }
 
         private void checkBox_back_constant_CheckedChanged(object sender, EventArgs e)
         {
-            _xmlInterface.BackgroundContantEnable = checkBox_back_constant.Checked;
+            if (_isGetInfo) return;
+            _xmlInterface.BackgroundConstantEnable = checkBox_back_constant.Checked;
         }
 
         private void numericUpDown_back_constant_val_ValueChanged(object sender, EventArgs e)
         {
+            if (_isGetInfo) return;
             _xmlInterface.BackgroundConstantValue = Convert.ToDouble(numericUpDown_back_constant_val.Value);
         }
 
@@ -1006,32 +1145,27 @@ namespace ExampleXMLInterface
 
         private void checkBox1_blur_CheckedChanged(object sender, EventArgs e)
         {
-            _xmlInterface.BlurEnable = checkBox_blur.Checked;
+            if (_isGetInfo || _bIsUIUpdate) return;
 
-            checkBox_blur.Checked = _xmlInterface.BlurEnable;
-            comboBox_blur_type.SelectedIndex = (int)_xmlInterface.BlurModeType;
-            numericUpDown_blur_ker.Value = _xmlInterface.BlurKernelValue;
-            numericUpDown_blur_ker.Maximum = _xmlInterface.BlurKernelValueMax;
+            _xmlInterface.BlurEnable = checkBox_blur.Checked;
+            UpdateBlurControls();
         }
 
         private void numericUpDown_blur_ker_ValueChanged(object sender, EventArgs e)
         {
-            _xmlInterface.BlurKernelValue = Convert.ToInt32(numericUpDown_blur_ker.Value);
+            if (_isGetInfo || _bIsUIUpdate) return;
 
-            checkBox_blur.Checked = _xmlInterface.BlurEnable;
-            comboBox_blur_type.SelectedIndex = (int)_xmlInterface.BlurModeType;
-            numericUpDown_blur_ker.Value = _xmlInterface.BlurKernelValue;
-            numericUpDown_blur_ker.Maximum = _xmlInterface.BlurKernelValueMax;
+            _xmlInterface.BlurKernelValue = Convert.ToInt32(numericUpDown_blur_ker.Value);
+            UpdateBlurControls();
         }
 
         private void comboBox_blur_type_SelectedIndexChanged(object sender, EventArgs e)
         {
-            _xmlInterface.BlurModeType = (BlurMode)comboBox_blur_type.SelectedIndex;
+            if (_isGetInfo || _bIsUIUpdate) return;
+            if (comboBox_blur_type.SelectedIndex < 0) return;
 
-            checkBox_blur.Checked = _xmlInterface.BlurEnable;
-            comboBox_blur_type.SelectedIndex = (int)_xmlInterface.BlurModeType;
-            numericUpDown_blur_ker.Value = _xmlInterface.BlurKernelValue;
-            numericUpDown_blur_ker.Maximum = _xmlInterface.BlurKernelValueMax;
+            _xmlInterface.BlurModeType = (BlurMode)comboBox_blur_type.SelectedIndex;
+            UpdateBlurControls();
         }
 
         private void button_load_path_Click(object sender, EventArgs e)
@@ -1083,7 +1217,7 @@ namespace ExampleXMLInterface
             }
             else
             {
-                MessageBox.Show("Please input load path.");
+                MessageBox.Show("Please input save path.");
             }
         }
 
@@ -1166,166 +1300,16 @@ namespace ExampleXMLInterface
         private void button_exe_lum_x86_Click(object sender, EventArgs e)
         {
             RunLumosityProgram("Lumosity_General_x86");
-
-            //bool is64BitOS = Environment.Is64BitOperatingSystem;
-
-            //string programFilesPath;
-            //string programFilesX86Path;
-
-            //if (is64BitOS)
-            //{
-            //    programFilesPath = Environment.GetEnvironmentVariable("ProgramW6432")
-            //                       ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-
-            //    programFilesX86Path = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            //}
-            //else
-            //{
-            //    // 32bit OS인 경우엔 둘 다 같은 경로
-            //    programFilesPath = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            //    programFilesX86Path = programFilesPath; // 동일하게 처리
-            //}
-
-            //// 실행할 외부 프로그램 경로 (예: 메모장)
-            //string exePath = Path.Combine(programFilesX86Path, "Shinhotek", "Lumosity_General_x86", "Lumosity.exe");
-
-            //// 파일 존재 여부 확인
-            //if (!File.Exists(exePath))
-            //{
-            //    Console.WriteLine("The executable file does not exist: " + exePath);
-            //    MessageBox.Show("The executable file does not exist: " + exePath);
-            //    return;
-            //}
-
-            //try
-            //{
-            //    // ProcessStartInfo 설정
-            //    ProcessStartInfo psi = new ProcessStartInfo
-            //    {
-            //        FileName = exePath,
-            //        UseShellExecute = true, // 관리자 권한 실행 시 true
-            //        Verb = "runas"          // 관리자 권한 요청
-            //    };
-
-            //    // 실행
-            //    Process.Start(psi);
-            //    Console.WriteLine("The program was run.");
-            //}
-            //catch (Exception ex)
-            //{
-            //    Console.WriteLine("Error occurred while running:");
-            //    Console.WriteLine(ex.Message);
-            //}
         }
 
         private void button_exe_lum_x64_Click(object sender, EventArgs e)
         {
             RunLumosityProgram("Lumosity_General_x64");
-
-            //bool is64BitOS = Environment.Is64BitOperatingSystem;
-
-            //string programFilesPath;
-            //string programFilesX86Path;
-
-            //if (is64BitOS)
-            //{
-            //    programFilesPath = Environment.GetEnvironmentVariable("ProgramW6432")
-            //                       ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-
-            //    programFilesX86Path = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            //}
-            //else
-            //{
-            //    // 32bit OS인 경우엔 둘 다 같은 경로
-            //    programFilesPath = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            //    programFilesX86Path = programFilesPath; // 동일하게 처리
-            //}
-
-            //// 실행할 외부 프로그램 경로 (예: 메모장)
-            //string exePath = Path.Combine(programFilesPath, "Shinhotek", "Lumosity_General_x64", "Lumosity.exe");
-
-            //// 파일 존재 여부 확인
-            //if (!File.Exists(exePath))
-            //{
-            //    Console.WriteLine("The executable file does not exist: " + exePath);
-            //    MessageBox.Show("The executable file does not exist: " + exePath);
-            //    return;
-            //}
-
-            //try
-            //{
-            //    // ProcessStartInfo 설정
-            //    ProcessStartInfo psi = new ProcessStartInfo
-            //    {
-            //        FileName = exePath,
-            //        UseShellExecute = true, // 관리자 권한 실행 시 true
-            //        Verb = "runas"          // 관리자 권한 요청
-            //    };
-
-            //    // 실행
-            //    Process.Start(psi);
-            //    Console.WriteLine("The program was run.");
-            //}
-            //catch (Exception ex)
-            //{
-            //    Console.WriteLine("Error occurred while running:");
-            //    Console.WriteLine(ex.Message);
-            //}
         }
 
         private void button_exe_lum_large_x64_Click(object sender, EventArgs e)
         {
             RunLumosityProgram("Lumosity_Large_x64");
-
-            //bool is64BitOS = Environment.Is64BitOperatingSystem;
-
-            //string programFilesPath;
-            //string programFilesX86Path;
-
-            //if (is64BitOS)
-            //{
-            //    programFilesPath = Environment.GetEnvironmentVariable("ProgramW6432")
-            //                       ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-
-            //    programFilesX86Path = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-            //}
-            //else
-            //{
-            //    // 32bit OS인 경우엔 둘 다 같은 경로
-            //    programFilesPath = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            //    programFilesX86Path = programFilesPath; // 동일하게 처리
-            //}
-
-            //// 실행할 외부 프로그램 경로 (예: 메모장)
-            //string exePath = Path.Combine(programFilesPath, "Shinhotek", "Lumosity_Large_x64", "Lumosity.exe");
-
-            //// 파일 존재 여부 확인
-            //if (!File.Exists(exePath))
-            //{
-            //    Console.WriteLine("The executable file does not exist: " + exePath);
-            //    MessageBox.Show("The executable file does not exist: " + exePath);
-            //    return;
-            //}
-
-            //try
-            //{
-            //    // ProcessStartInfo 설정
-            //    ProcessStartInfo psi = new ProcessStartInfo
-            //    {
-            //        FileName = exePath,
-            //        UseShellExecute = true, // 관리자 권한 실행 시 true
-            //        Verb = "runas"          // 관리자 권한 요청
-            //    };
-
-            //    // 실행
-            //    Process.Start(psi);
-            //    Console.WriteLine("The program was run.");
-            //}
-            //catch (Exception ex)
-            //{
-            //    Console.WriteLine("Error occurred while running:");
-            //    Console.WriteLine(ex.Message);
-            //}
         }
     }
 }
